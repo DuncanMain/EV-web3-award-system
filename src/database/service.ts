@@ -108,11 +108,7 @@ export interface SpendReservationRecord {
   settled_amount?: string | null;
   released_amount?: string | null;
   delivered_kwh?: string | null;
-  settlement_context?: {
-    deliveredKwh: string;
-    normalizedThreeDecimal: string;
-    sourcePrecision: number;
-  } | null;
+  settlement_context?: SettlementContextRecord | null;
   status: 'reserved' | 'settling' | 'settled' | 'released';
   tx_hash?: string | null;
   error_message?: string | null;
@@ -121,6 +117,25 @@ export interface SpendReservationRecord {
   reserved_at: Date;
   settled_at?: Date | null;
   updated_at: Date;
+}
+
+/**
+ * Versioned settlement evidence. Version 2 is written atomically with a
+ * fresh reservation claim; older rows intentionally remain distinguishable so
+ * a historical `settling` row cannot be resumed without a spend operation.
+ */
+export interface SettlementContextRecord {
+  version?: number;
+  marker?: string;
+  reservationId?: string;
+  uid?: string;
+  walletAddress?: string;
+  sessionId?: string;
+  providerId?: string;
+  reservedAmount?: string;
+  deliveredKwh: string;
+  normalizedThreeDecimal: string;
+  sourcePrecision: number;
 }
 
 export type TokenOperationType = 'award' | 'spend';
@@ -2541,6 +2556,113 @@ export const SpendReceipts = {
 
 /** Durable session reservations. Active reservations reduce API availability but
  * do not move on-chain tokens until a matching final CDR is received. */
+export const SETTLEMENT_CONTEXT_VERSION = 2 as const;
+export const SETTLEMENT_CONTEXT_MARKER = 'atomic_claim' as const;
+
+type SettlementDeliveryContext = Pick<SettlementContextRecord, 'deliveredKwh' | 'normalizedThreeDecimal' | 'sourcePrecision'>;
+
+function settlementDeliveryContext(deliveredKwh: number): SettlementDeliveryContext {
+  if (!Number.isFinite(deliveredKwh) || deliveredKwh < 0) {
+    throw new Error('INVALID_SETTLEMENT_CONTEXT: deliveredKwh must be a finite non-negative value');
+  }
+  const raw = String(deliveredKwh).trim();
+  if (!/^\d+(?:\.\d+)?$/.test(raw) || raw.split('.')[1]?.length > 12) {
+    throw new Error('INVALID_SETTLEMENT_CONTEXT: deliveredKwh must be a bounded decimal value');
+  }
+  const [whole, fraction = ''] = raw.split('.');
+  return {
+    deliveredKwh: `${whole}.${fraction || '0'}`,
+    normalizedThreeDecimal: `${whole}.${fraction.slice(0, 3).padEnd(3, '0')}`,
+    sourcePrecision: fraction.length,
+  };
+}
+
+function atomicSettlementContext(
+  reservation: Pick<SpendReservationRecord, 'id' | 'uid' | 'wallet_address' | 'session_id' | 'provider_id' | 'reserved_amount'>,
+  deliveredKwh: number,
+): SettlementContextRecord {
+  const amount = canonicalTokenAmount(reservation.reserved_amount);
+  if (!amount) throw new Error('UNSUPPORTED_TOKEN_PRECISION: reservation amount is invalid');
+  return {
+    version: SETTLEMENT_CONTEXT_VERSION,
+    marker: SETTLEMENT_CONTEXT_MARKER,
+    reservationId: reservation.id,
+    uid: reservation.uid,
+    walletAddress: reservation.wallet_address,
+    sessionId: reservation.session_id,
+    providerId: reservation.provider_id,
+    reservedAmount: amount.decimal,
+    ...settlementDeliveryContext(deliveredKwh),
+  };
+}
+
+/** Only a freshly claimed, reservation-bound context may resume a missing spend claim. */
+export function isAtomicSettlementClaimContext(
+  context: SettlementContextRecord | null | undefined,
+  reservation: Pick<SpendReservationRecord, 'id' | 'uid' | 'wallet_address' | 'session_id' | 'provider_id' | 'reserved_amount'>,
+  deliveredKwh: number,
+): boolean {
+  if (!context
+    || context.version !== SETTLEMENT_CONTEXT_VERSION
+    || context.marker !== SETTLEMENT_CONTEXT_MARKER) return false;
+  let expected: SettlementContextRecord;
+  try {
+    expected = atomicSettlementContext(reservation, deliveredKwh);
+  } catch {
+    return false;
+  }
+  const expectedWalletAddress = typeof expected.walletAddress === 'string'
+    ? expected.walletAddress.toLowerCase()
+    : undefined;
+  return context.reservationId === expected.reservationId
+    && context.uid === expected.uid
+    && typeof context.walletAddress === 'string'
+    && expectedWalletAddress !== undefined
+    && context.walletAddress.toLowerCase() === expectedWalletAddress
+    && context.sessionId === expected.sessionId
+    && context.providerId === expected.providerId
+    && context.reservedAmount === expected.reservedAmount
+    && context.deliveredKwh === expected.deliveredKwh
+    && context.normalizedThreeDecimal === expected.normalizedThreeDecimal
+    && context.sourcePrecision === expected.sourcePrecision;
+}
+
+/**
+ * Add the claim marker without discarding compatible evidence written by an
+ * older release while the row was still reserved. Conflicting evidence is
+ * rejected before the status transition, so a retry cannot silently change
+ * the delivered energy that the reservation records.
+ */
+function atomicClaimSettlementContext(
+  reservation: SpendReservationRecord,
+  deliveredKwh: number,
+): SettlementContextRecord {
+  const expected = atomicSettlementContext(reservation, deliveredKwh);
+  const existing = reservation.settlement_context;
+  if (existing) {
+    if (existing.version === SETTLEMENT_CONTEXT_VERSION && existing.marker === SETTLEMENT_CONTEXT_MARKER) {
+      if (!isAtomicSettlementClaimContext(existing, reservation, deliveredKwh)) {
+        throw new Error('RESERVATION_SETTLEMENT_CONTEXT_MISMATCH');
+      }
+    } else {
+      if (existing.deliveredKwh !== expected.deliveredKwh
+        || (existing.normalizedThreeDecimal !== undefined
+          && existing.normalizedThreeDecimal !== expected.normalizedThreeDecimal)
+        || (existing.sourcePrecision !== undefined && existing.sourcePrecision !== expected.sourcePrecision)) {
+        throw new Error('RESERVATION_SETTLEMENT_CONTEXT_MISMATCH');
+      }
+    }
+  }
+  if (reservation.delivered_kwh !== null && reservation.delivered_kwh !== undefined) {
+    const [whole, fraction = ''] = String(reservation.delivered_kwh).split('.');
+    const normalized = `${whole}.${fraction.slice(0, 3).padEnd(3, '0')}`;
+    if (normalized !== expected.normalizedThreeDecimal) {
+      throw new Error('RESERVATION_SETTLEMENT_CONTEXT_MISMATCH');
+    }
+  }
+  return { ...existing, ...expected };
+}
+
 export const SpendReservations = {
   async findByIdForUid(id: string, uid: string): Promise<SpendReservationRecord | undefined> {
     const db = getDatabase();
@@ -2651,13 +2773,33 @@ export const SpendReservations = {
     });
   },
 
-  async claimForSettlement(uid: string, sessionId: string, providerId: string): Promise<SpendReservationRecord | undefined> {
+  async claimForSettlement(
+    uid: string,
+    sessionId: string,
+    providerId: string,
+    deliveredKwh: number,
+  ): Promise<SpendReservationRecord | undefined> {
     const db = getDatabase();
-    const [record] = await db('spend_reservations')
-      .where({ uid, session_id: sessionId, provider_id: providerId, status: 'reserved' })
-      .update({ status: 'settling', error_message: null, updated_at: db.fn.now() })
-      .returning('*');
-    return record;
+    return db.transaction(async trx => {
+      const current = await trx('spend_reservations')
+        .where({ uid, session_id: sessionId, provider_id: providerId, status: 'reserved' })
+        .forUpdate()
+        .first() as SpendReservationRecord | undefined;
+      if (!current) return undefined;
+
+      const context = atomicClaimSettlementContext(current, deliveredKwh);
+      const [record] = await trx('spend_reservations')
+        .where({ id: current.id, status: 'reserved' })
+        .update({
+          status: 'settling',
+          delivered_kwh: current.delivered_kwh ?? context.normalizedThreeDecimal,
+          settlement_context: context,
+          error_message: null,
+          updated_at: trx.fn.now(),
+        })
+        .returning('*') as SpendReservationRecord[];
+      return record;
+    });
   },
 
   /**
@@ -2667,21 +2809,7 @@ export const SpendReservations = {
    * context untouched.
    */
   async persistSettlementContext(id: string, deliveredKwh: number): Promise<SpendReservationRecord> {
-    if (!Number.isFinite(deliveredKwh) || deliveredKwh < 0) {
-      throw new Error('INVALID_SETTLEMENT_CONTEXT: deliveredKwh must be a finite non-negative value');
-    }
-    const raw = String(deliveredKwh).trim();
-    if (!/^\d+(?:\.\d+)?$/.test(raw) || raw.split('.')[1]?.length > 12) {
-      throw new Error('INVALID_SETTLEMENT_CONTEXT: deliveredKwh must be a bounded decimal value');
-    }
-    const [whole, fraction = ''] = raw.split('.');
-    const normalized = `${whole}.${fraction.slice(0, 3).padEnd(3, '0')}`;
-    const sourcePrecision = fraction.length;
-    const settlementContext = {
-      deliveredKwh: `${whole}.${fraction || '0'}`,
-      normalizedThreeDecimal: normalized,
-      sourcePrecision,
-    };
+    const settlementContext = settlementDeliveryContext(deliveredKwh);
     const db = getDatabase();
     return db.transaction(async trx => {
       const current = await trx('spend_reservations').where({ id }).forUpdate().first() as SpendReservationRecord | undefined;
@@ -2697,11 +2825,11 @@ export const SpendReservations = {
         const existingRaw = String(current.delivered_kwh);
         const [existingWhole, existingFraction = ''] = existingRaw.split('.');
         const existingNormalized = `${existingWhole}.${existingFraction.slice(0, 3).padEnd(3, '0')}`;
-        if (existingNormalized !== normalized) throw new Error('RESERVATION_SETTLEMENT_CONTEXT_MISMATCH');
+        if (existingNormalized !== settlementContext.normalizedThreeDecimal) throw new Error('RESERVATION_SETTLEMENT_CONTEXT_MISMATCH');
         return current;
       }
       const [record] = await trx('spend_reservations').where({ id }).update({
-        delivered_kwh: normalized,
+        delivered_kwh: settlementContext.normalizedThreeDecimal,
         settlement_context: settlementContext,
         updated_at: trx.fn.now(),
       }).returning('*') as SpendReservationRecord[];

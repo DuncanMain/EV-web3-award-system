@@ -62,17 +62,28 @@ after deployment; provider credentials remain environment-only.
 
 After the backup is verified, the workflow pulls the pinned candidate and
 runs the recovery configuration check in a network-isolated container. Once
-the check passes, it promotes the staged Compose file and starts only the
-`app` service. It verifies the running container uses the candidate digest,
-then polls the loopback `/ingest/health` endpoint with bounded timeouts.
-A healthy launch saves the digest as `NEVERFLAT_IMAGE` in the target `.env`
-so later app restarts use the same image. The previously recorded digest
-remains the reference for an operator-led rollback.
-A failed health check fails the job without running a financial or
-admin smoke test. The workflow does not use --remove-orphans, start or
-recreate the database, mutate a different Compose project, or print the
-database dump or secret values. The backup is retained below
-/root/neverflat/backups for the target operator.
+the check passes, it validates and preserves any existing immutable
+`NEVERFLAT_IMAGE` pin before replacing the app. If no valid pin exists (the
+first rollout from the legacy `:latest` setup), it resolves the exact
+repository digest of the currently running `neverflat-app` and saves that
+reference instead. The workflow logs the rollback digest before starting the
+candidate. A retry preserves the known-good rollback image even if the failed
+candidate is still running.
+
+It then promotes the staged Compose file and starts only the `app` service.
+It verifies the running container uses the candidate digest, then polls the
+loopback `/ingest/health` endpoint with bounded timeouts. The required
+read-only API smoke runs next. Only after that smoke succeeds does a separate
+target-side step recheck the candidate image and container identity and
+atomically save the candidate digest as `NEVERFLAT_IMAGE` in `.env` for later
+restarts. A startup, health, or smoke failure leaves the previous pin
+available. An operator handles any rollback because the candidate may already
+have created financial activity.
+
+The workflow does not use --remove-orphans, start or recreate the database,
+mutate a different Compose project, or print the database dump or secret
+values. The backup is retained below `/root/neverflat/backups` for the target
+operator.
 
 ## Target facts and invariants
 
@@ -185,13 +196,15 @@ preservation, partner delivery, or live chain state.
 
 ## Rollback and incident handling
 
-If the new app fails health or readiness, retain the image, logs, backup
-manifest, migration output, and RPC/transaction evidence. Stop the app through
-the target's normal operator process and use a compatible image only after
-checking schema and pending financial operations. Use the previous known-good
-image digest when selecting the rollback image. Do not roll back the
-database over chain activity, delete audit rows, rewrite wallet mappings,
-submit a compensating transfer, or blindly replay an unknown operation.
+If the new app fails health, readiness, or the post-start smoke, retain the
+image, logs, backup manifest, migration output, and RPC/transaction evidence.
+The target `.env` should still contain the last verified immutable image
+reference. Verify it against the operator's release record before using it.
+Stop the app through the target's normal operator process and use a compatible
+image only after checking schema and pending financial operations. Do not roll
+back the database over chain activity, delete audit rows, rewrite wallet
+mappings, submit a compensating transfer, or blindly replay an unknown
+operation.
 
 An older image may not understand active-wallet selection or transaction
 reliability state. A rollback therefore requires a reviewed schema/data

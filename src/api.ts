@@ -17,7 +17,20 @@ import { recoverSpendOperation } from './spendExecutor';
 import type { SpendOperationRequest, ReliableSpendExecutionResult } from './spendExecutor';
 import { approveUserForSpendingViaFunding, moveFundsFromManagedWallet, recordSpend, revokeAllowanceOnManagedWallet } from './database/integration';
 import { getManagedWalletAddress, getUserWalletConfig, resolveActiveUidAddress, setUserWalletMode, WalletMode } from './user/userService';
-import { Awards, Spends, Users, Balances, LinkedWallets, SpendReceipts, SpendReservations, AuditLogs, ReconciliationReports, TokenOperations, TreasuryTransactions } from './database/service';
+import {
+  Awards,
+  Spends,
+  Users,
+  Balances,
+  LinkedWallets,
+  SpendReceipts,
+  SpendReservations,
+  AuditLogs,
+  ReconciliationReports,
+  TokenOperations,
+  TreasuryTransactions,
+  isAtomicSettlementClaimContext,
+} from './database/service';
 import type { AuditLogRecord, TokenOperationRecord, AwardRecoveryReadinessSnapshot } from './database/service';
 import {
   RawSession,
@@ -1741,6 +1754,39 @@ async function persistReservationSettlementContext(
   return { reservationId: reservation.id, deliveredKwh };
 }
 
+/** Claim errors occur before the normal settlement try/catch, so turn them
+ * into the same safe public recovery shape without resetting a reserved row.
+ */
+async function claimReservationForSettlement(
+  uid: string,
+  sessionId: string,
+  providerId: string,
+  deliveredKwh: number,
+  reservationId?: string,
+) {
+  try {
+    return await SpendReservations.claimForSettlement(uid, sessionId, providerId, deliveredKwh);
+  } catch (err) {
+    const mismatch = getErrorMessage(err).toUpperCase().includes('MISMATCH');
+    throw makeTokenRecoveryError(
+      mismatch
+        ? 'Reservation delivered-energy context differs from the original CDR; operator review is required.'
+        : 'Reservation settlement claim could not be persisted before token submission.',
+      {
+        pending: true,
+        settlementPending: true,
+        retryable: !mismatch,
+        requiresReview: mismatch,
+        reservationId,
+        movementOutcome: 'no_movement',
+        financialStatus: 'unknown',
+        errorCode: mismatch ? 'RESERVATION_CONTEXT_MISMATCH' : 'RESERVATION_CONTEXT_PERSISTENCE_UNAVAILABLE',
+        stage: 'recovery',
+      },
+    );
+  }
+}
+
 /**
  * A settled reservation may be replayed only from the original durable spend
  * intent.  The reservation row has the hash and projection state, but its
@@ -2004,9 +2050,16 @@ async function settleReservationFromCdr(session: NormalisedSession) {
   // call.  A previously `settling` row without a durable token operation is
   // an ambiguous historical state: do not create a new operation that might
   // duplicate an earlier submission; leave it for operator review.
+  const deliveredKwh = session.energyDirection === 'CHARGE' ? session.energyKWh : 0;
   let claimedByThisRequest = false;
   if (reservation?.status === 'reserved') {
-    const claimed = await SpendReservations.claimForSettlement(session.uid, reservationSessionId, session.providerId);
+    const claimed = await claimReservationForSettlement(
+      session.uid,
+      reservationSessionId,
+      session.providerId,
+      deliveredKwh,
+      reservation.id,
+    );
     if (claimed) {
       reservation = claimed;
       claimedByThisRequest = true;
@@ -2015,7 +2068,12 @@ async function settleReservationFromCdr(session: NormalisedSession) {
     }
   }
   if (!reservation) {
-    reservation = await SpendReservations.claimForSettlement(session.uid, reservationSessionId, session.providerId);
+    reservation = await claimReservationForSettlement(
+      session.uid,
+      reservationSessionId,
+      session.providerId,
+      deliveredKwh,
+    );
     claimedByThisRequest = Boolean(reservation);
   }
   if (!reservation) return null;
@@ -2035,14 +2093,13 @@ async function settleReservationFromCdr(session: NormalisedSession) {
         { pending: true, requiresReview: true, reservationId: reservation.id, financialStatus: 'unknown' },
       );
     }
-    if (!recoveryOperation) {
+    if (!recoveryOperation && !isAtomicSettlementClaimContext(reservation.settlement_context, reservation, deliveredKwh)) {
       throw makeTokenRecoveryError(
         'Reservation is stuck settling without a durable token operation and requires operator review.',
         { pending: true, requiresReview: true, reservationId: reservation.id, financialStatus: 'unknown' },
       );
     }
   }
-  const deliveredKwh = session.energyDirection === 'CHARGE' ? session.energyKWh : 0;
   const { settledAmount: amount } = calculateReservationSettlement(Number(reservation.reserved_amount), deliveredKwh);
   try {
     const settlementContext = await persistReservationSettlementContext(reservation, deliveredKwh, amount);

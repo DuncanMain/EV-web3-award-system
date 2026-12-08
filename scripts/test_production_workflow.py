@@ -93,6 +93,8 @@ def write_fake_docker(directory: Path) -> None:
                 exit 1
               elif [[ "$mode" == "wrong-app" ]]; then
                 printf 'other|app\n'
+              elif [[ "$*" == *".State.Running"* ]]; then
+                printf 'true\n'
               elif [[ "$*" == *".Config.Image"* ]]; then
                 printf '%s\n' "${CANDIDATE_IMAGE:-ghcr.io/zentrixlab/neverflat@sha256:$(printf '2%.0s' {1..64})}"
               elif [[ "$*" == *".Image"* ]]; then
@@ -104,7 +106,11 @@ def write_fake_docker(directory: Path) -> None:
             fi
             if [[ "${1:-}" == "image" && "${2:-}" == "inspect" ]]; then
               if [[ "$*" == *"RepoDigests"* ]]; then
-                printf '%s\n' "${CANDIDATE_IMAGE:-ghcr.io/zentrixlab/neverflat@sha256:$(printf '2%.0s' {1..64})}"
+                if [[ "${3:-}" == "${CANDIDATE_IMAGE:-}" ]]; then
+                  printf '%s\n' "${CANDIDATE_IMAGE:-ghcr.io/zentrixlab/neverflat@sha256:$(printf '2%.0s' {1..64})}"
+                else
+                  printf '%s\n' "${PREVIOUS_IMAGE:-ghcr.io/zentrixlab/neverflat@sha256:$(printf '3%.0s' {1..64})}"
+                fi
               else
                 printf '%s\n' "${FAKE_IMAGE_ID:-sha256:$(printf '1%.0s' {1..64})}"
               fi
@@ -148,7 +154,18 @@ def write_fake_python(directory: Path) -> None:
         textwrap.dedent(
             r"""
             #!/usr/bin/env bash
+            set -euo pipefail
             cat >/dev/null
+            if [[ -n "${IMAGE_REF:-}" && -n "${ENV_PATH:-}" ]]; then
+              fake_pin_path="${ENV_PATH}.fake-pin"
+              if [[ -f "$ENV_PATH" ]]; then
+                grep -v '^NEVERFLAT_IMAGE=' "$ENV_PATH" > "$fake_pin_path" || true
+              else
+                : > "$fake_pin_path"
+              fi
+              printf 'NEVERFLAT_IMAGE=%s\n' "$IMAGE_REF" >> "$fake_pin_path"
+              mv -- "$fake_pin_path" "$ENV_PATH"
+            fi
             printf 'python3 %s\n' "$*" >> "$FAKE_LOG"
             """
         ).lstrip(),
@@ -173,6 +190,7 @@ class AutomaticWorkflowTests(unittest.TestCase):
         cls.workflow = WORKFLOW.read_text(encoding="utf-8")
         cls.pre_stage_script = extract_workflow_script(cls.workflow, "Verify NEVERFLAT target before staging")
         cls.deploy_script = extract_workflow_script(cls.workflow, "Deploy to server")
+        cls.pin_script = extract_workflow_script(cls.workflow, "Persist verified production image pin")
 
     def test_workflow_forwards_explicit_source_commit_and_restores_from_stdin(self):
         self.assertIn("SOURCE_COMMIT: ${{ github.sha }}", self.workflow)
@@ -193,7 +211,8 @@ class AutomaticWorkflowTests(unittest.TestCase):
         self.assertIn("network_mode: none", self.deploy_script)
         self.assertIn("dist/checkAwardRecoveryConfig.js --require-enabled", self.deploy_script)
         self.assertIn("STAGED_COMPOSE_FILE", self.deploy_script)
-        self.assertIn("image_ref = os.environ['CANDIDATE_IMAGE']", self.deploy_script)
+        self.assertIn("previous_image_ref", self.deploy_script)
+        self.assertIn("persist_image_pin \"$previous_image_ref\"", self.deploy_script)
         self.assertIn('mv -- "$STAGED_COMPOSE_FILE" "$COMPOSE_FILE"', self.deploy_script)
         self.assertLess(
             self.deploy_script.index("dist/checkAwardRecoveryConfig.js --require-enabled"),
@@ -204,9 +223,22 @@ class AutomaticWorkflowTests(unittest.TestCase):
             self.deploy_script.index('up -d --no-deps --pull never app'),
         )
         self.assertGreater(
-            self.deploy_script.index("image_ref = os.environ['CANDIDATE_IMAGE']"),
-            self.deploy_script.index('healthy=0'),
+            self.workflow.index("- name: Persist verified production image pin"),
+            self.workflow.index("- name: Verify deployed API contract with read-only smoke"),
         )
+
+    def test_image_pin_is_success_only_after_full_smoke_and_rechecks_candidate(self):
+        smoke = self.workflow.index("- name: Verify deployed API contract with read-only smoke")
+        pin = self.workflow.index("- name: Persist verified production image pin")
+        artifact = self.workflow.index("- name: Upload sanitized live API smoke evidence")
+        self.assertLess(smoke, pin)
+        self.assertLess(pin, artifact)
+        self.assertIn('docker inspect neverflat-app --format \'{{.State.Running}}\'', self.pin_script)
+        self.assertIn('docker inspect neverflat-app --format \'{{.Image}}\'', self.pin_script)
+        self.assertIn('docker inspect neverflat-app --format \'{{.Config.Image}}\'', self.pin_script)
+        self.assertIn("running NEVERFLAT app image ID does not match the verified candidate", self.pin_script)
+        self.assertIn("running NEVERFLAT app image reference is not the verified candidate digest", self.pin_script)
+        self.assertIn("os.replace(pending.name, path)", self.pin_script)
 
     def test_compose_fallback_is_manual_only_and_release_uses_candidate_digest(self):
         compose = (ROOT / "compose.production.yaml").read_text(encoding="utf-8")
@@ -252,10 +284,13 @@ class AutomaticWorkflowTests(unittest.TestCase):
         target = root / "neverflat"
         target.mkdir(parents=True)
         previous_image = "ghcr.io/zentrixlab/neverflat@sha256:" + ("3" * 64)
-        (target / ".env").write_text(
-            "EXISTING_SETTING=preserved\nNEVERFLAT_IMAGE=" + previous_image + "\n",
-            encoding="utf-8",
-        )
+        running_image = previous_image
+        if mode == "running-different":
+            running_image = "ghcr.io/zentrixlab/neverflat@sha256:" + ("4" * 64)
+        env_text = "EXISTING_SETTING=preserved\n"
+        if mode != "first-rollout":
+            env_text += "NEVERFLAT_IMAGE=" + previous_image + "\n"
+        (target / ".env").write_text(env_text, encoding="utf-8")
         (target / "compose.production.yaml").write_text("services: {}\n", encoding="utf-8")
         staging = target / ".release-staging"
         staging.mkdir()
@@ -295,6 +330,7 @@ class AutomaticWorkflowTests(unittest.TestCase):
                 "IMAGE_REPOSITORY": "ghcr.io/zentrixlab/neverflat",
                 "CANDIDATE_DIGEST": "sha256:" + ("2" * 64),
                 "CANDIDATE_IMAGE": "ghcr.io/zentrixlab/neverflat@sha256:" + ("2" * 64),
+                "PREVIOUS_IMAGE": running_image,
                 "PATH": os.pathsep.join(
                     [str(fake_bin), r"C:\Program Files\Git\usr\bin", env.get("PATH", "")]
                 ),
@@ -313,6 +349,33 @@ class AutomaticWorkflowTests(unittest.TestCase):
             timeout=30,
         )
         return result, target
+
+    def run_pin_script(self, script: str, root: Path, target: Path) -> subprocess.CompletedProcess[str]:
+        bash = bash_path()
+        script_path = root / "pin-workflow.sh"
+        script_path.write_text(test_script_for_target(script, target, bash), encoding="utf-8")
+        env = os.environ.copy()
+        env.update(
+            {
+                "TEST_NEVERFLAT": bash_native_path(target, bash),
+                "FAKE_LOG": str(root / "calls.log"),
+                "FAKE_MODE": "success",
+                "IMAGE_REPOSITORY": "ghcr.io/zentrixlab/neverflat",
+                "CANDIDATE_DIGEST": "sha256:" + ("2" * 64),
+                "CANDIDATE_IMAGE": "ghcr.io/zentrixlab/neverflat@sha256:" + ("2" * 64),
+                "PATH": os.pathsep.join(
+                    [str(root / "bin"), r"C:\Program Files\Git\usr\bin", env.get("PATH", "")]
+                ),
+            }
+        )
+        return subprocess.run(
+            [bash, str(script_path)],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
 
     def test_pre_stage_guard_rejects_wrong_db_app_and_compose_symlink_before_mutation(self):
         for mode in ("wrong-db", "wrong-app"):
@@ -422,6 +485,53 @@ class AutomaticWorkflowTests(unittest.TestCase):
             self.assertTrue(list((target / "backups").glob("*.dump")))
             self.assertEqual(list(target.glob(".docker-config.*")), [])
             self.assertIn("NEVERFLAT_IMAGE=ghcr.io/zentrixlab/neverflat@sha256:" + ("3" * 64), (target / ".env").read_text(encoding="utf-8"))
+
+    def test_first_rollout_captures_running_digest_before_replacement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            result, target = self.run_workflow_script(self.deploy_script, root, mode="first-rollout")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            env_text = (target / ".env").read_text(encoding="utf-8")
+            self.assertIn("NEVERFLAT_IMAGE=ghcr.io/zentrixlab/neverflat@sha256:" + ("3" * 64), env_text)
+            self.assertNotIn("NEVERFLAT_IMAGE=ghcr.io/zentrixlab/neverflat@sha256:" + ("2" * 64), env_text)
+            self.assertIn("NEVERFLAT rollback image: ghcr.io/zentrixlab/neverflat@sha256:" + ("3" * 64), result.stdout)
+            calls = (root / "calls.log").read_text(encoding="utf-8")
+            self.assertIn("docker image inspect sha256:" + ("1" * 64), calls)
+
+    def test_existing_good_pin_survives_different_still_running_candidate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            result, target = self.run_workflow_script(self.deploy_script, root, mode="running-different")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            env_text = (target / ".env").read_text(encoding="utf-8")
+            self.assertIn("NEVERFLAT_IMAGE=ghcr.io/zentrixlab/neverflat@sha256:" + ("3" * 64), env_text)
+            self.assertNotIn("NEVERFLAT_IMAGE=ghcr.io/zentrixlab/neverflat@sha256:" + ("4" * 64), env_text)
+            calls = (root / "calls.log").read_text(encoding="utf-8")
+            self.assertNotIn("docker image inspect sha256:" + ("1" * 64), calls)
+
+    def test_smoke_failure_leaves_predeployment_pin_and_success_step_is_not_invoked(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            result, target = self.run_workflow_script(self.deploy_script, root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # The extracted deploy step models the target-side replacement and
+            # health gate. A failed runner smoke skips the following SSH step,
+            # so the predeployment pin must remain available for recovery.
+            env_text = (target / ".env").read_text(encoding="utf-8")
+            self.assertIn("NEVERFLAT_IMAGE=ghcr.io/zentrixlab/neverflat@sha256:" + ("3" * 64), env_text)
+            self.assertNotIn("NEVERFLAT_IMAGE=ghcr.io/zentrixlab/neverflat@sha256:" + ("2" * 64), env_text)
+
+    def test_successful_smoke_pin_step_updates_candidate_after_recheck(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            result, target = self.run_workflow_script(self.deploy_script, root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            pin_result = self.run_pin_script(self.pin_script, root, target)
+            self.assertEqual(pin_result.returncode, 0, pin_result.stderr)
+            self.assertIn(
+                "NEVERFLAT_IMAGE=ghcr.io/zentrixlab/neverflat@sha256:" + ("2" * 64),
+                (target / ".env").read_text(encoding="utf-8"),
+            )
 
     def test_recovery_preflight_failure_keeps_active_compose_and_app_untouched(self):
         with tempfile.TemporaryDirectory() as temp:
