@@ -17,8 +17,8 @@ import { recoverSpendOperation } from './spendExecutor';
 import type { SpendOperationRequest, ReliableSpendExecutionResult } from './spendExecutor';
 import { approveUserForSpendingViaFunding, moveFundsFromManagedWallet, recordSpend, revokeAllowanceOnManagedWallet } from './database/integration';
 import { getManagedWalletAddress, getUserWalletConfig, resolveActiveUidAddress, setUserWalletMode, WalletMode } from './user/userService';
-import { Awards, Spends, Users, Balances, LinkedWallets, SpendReceipts, SpendReservations, AuditLogs, ReconciliationReports, TokenOperations } from './database/service';
-import type { AuditLogRecord, TokenOperationRecord } from './database/service';
+import { Awards, Spends, Users, Balances, LinkedWallets, SpendReceipts, SpendReservations, AuditLogs, ReconciliationReports, TokenOperations, TreasuryTransactions } from './database/service';
+import type { AuditLogRecord, TokenOperationRecord, AwardRecoveryReadinessSnapshot } from './database/service';
 import {
   RawSession,
   OCPICDRFormat,
@@ -59,7 +59,11 @@ import { verifySpendEvidence } from './spendEvidence';
 import type { SpendEvidenceFailure } from './spendEvidence';
 import { createAdminOperationsRouter, getAdminOperationRecoveryStatus } from './adminOperations';
 import type { AdminRecoveryOutcome } from './adminOperations';
-import { createRpcProvider, getPolygonRpcUrl } from './rpcProvider';
+import {
+  completeAwardRecoveryAfterSettlement,
+  startAwardTransactionRecovery,
+} from './awardRecovery';
+import { createRpcProvider, getConfiguredChainId, getPolygonRpcUrl, withRpcReadRetry } from './rpcProvider';
 import { presentAuditEvent } from './auditPresentation';
 import {
   AdminAlertSettingsError,
@@ -316,6 +320,55 @@ function getRegisteredAdmins(): Array<{ email: string; password: string }> {
     { email: ADMIN_EMAIL, password: ADMIN_PASSWORD || '' },
     { email: BEIA_ADMIN_EMAIL, password: BEIA_ADMIN_PASSWORD || '' },
   ].filter((admin) => isEmailAddress(admin.email) && Boolean(admin.password));
+}
+
+const UNAVAILABLE_AWARD_RECOVERY_READINESS: AwardRecoveryReadinessSnapshot = {
+  status: 'unavailable',
+  pendingCount: null,
+  oldestPendingAt: null,
+  treasury: 'unknown',
+  lastCheckedAt: null,
+};
+
+/**
+ * Read-only admin visibility for ordinary-award recovery.  The provider
+ * nonce read is bounded and uses the same live signer as transaction intake;
+ * unsupported older schemas return a safe unavailable DTO instead of
+ * exposing lease rows or recovery payloads.
+ */
+async function getAwardRecoveryReadiness(): Promise<AwardRecoveryReadinessSnapshot> {
+  let signerAddress = '';
+  let chainId = '0';
+  try {
+    chainId = String(getConfiguredChainId());
+  } catch {
+    // The service can still report the safe database backlog; nonce
+    // classification will remain unknown without a valid configured chain.
+    chainId = '0';
+  }
+  try {
+    signerAddress = ethers.getAddress(await treasurySigner.getAddress());
+  } catch {
+    signerAddress = '';
+  }
+
+  try {
+    return await TreasuryTransactions.getAwardRecoveryReadiness({
+      chainId,
+      signerAddress,
+      getPendingNonce: () => {
+        if (!treasurySigner.provider || !signerAddress || chainId === '0') {
+          throw new Error('TREASURY_SIGNER_CONTEXT_UNAVAILABLE');
+        }
+        return withRpcReadRetry(
+          () => treasurySigner.provider!.getTransactionCount(signerAddress, 'pending'),
+          { maxAttempts: 3, timeoutMs: 5_000, delayMs: 100 },
+        );
+      },
+    });
+  } catch {
+    return UNAVAILABLE_AWARD_RECOVERY_READINESS;
+  }
 }
 
 async function getReadinessChecks(): Promise<Array<{
@@ -5096,6 +5149,18 @@ function buildOpenApiSpec(req: Request) {
             failedCount: { type: 'integer' },
             warningCount: { type: 'integer' },
             checks: { type: 'array', items: { $ref: '#/components/schemas/ReadinessCheck' } },
+            awardRecovery: { $ref: '#/components/schemas/AwardRecoveryReadiness' },
+          },
+        },
+        AwardRecoveryReadiness: {
+          type: 'object',
+          required: ['status', 'pendingCount', 'oldestPendingAt', 'treasury', 'lastCheckedAt'],
+          properties: {
+            status: { type: 'string', enum: ['available', 'unavailable'] },
+            pendingCount: { type: 'integer', minimum: 0, nullable: true },
+            oldestPendingAt: { type: 'string', format: 'date-time', nullable: true },
+            treasury: { type: 'string', enum: ['clear', 'waiting', 'blocked', 'unknown'] },
+            lastCheckedAt: { type: 'string', format: 'date-time', nullable: true },
           },
         },
         AdminAlertTestResponse: {
@@ -6006,6 +6071,16 @@ app.post('/ingest/cdr', validateIngestApiKey, async (req: Request, res: Response
       }
       throw err;
     }
+
+    // The normal caller path owns the original CDR, so it can close an
+    // opt-in background recovery job only after award projection and any
+    // matching reservation have reached a verified terminal state.  A failed
+    // completion marker does not alter the public response; the next worker
+    // pass safely re-enters the same idempotent settlement path.
+    await completeAwardRecoveryAfterSettlement(
+      awardOperationKey(providerId, sessionId),
+      reservationSettlement,
+    );
 
     return res.status(200).json({
       status: result.duplicate ? 'duplicate' : 'accepted',
@@ -9135,7 +9210,10 @@ app.get('/admin/pilot-metrics', validateAdmin, async (req: Request, res: Respons
  * GET /admin/readiness
  */
 app.get('/admin/readiness', validateAdmin, async (_req: Request, res: Response) => {
-  const checks = await getReadinessChecks();
+  const [checks, awardRecovery] = await Promise.all([
+    getReadinessChecks(),
+    getAwardRecoveryReadiness(),
+  ]);
   const failed = checks.filter(check => check.status === 'fail');
   const warnings = checks.filter(check => check.status === 'warn');
   res.status(failed.length ? 503 : 200).json({
@@ -9143,6 +9221,7 @@ app.get('/admin/readiness', validateAdmin, async (_req: Request, res: Response) 
     failedCount: failed.length,
     warningCount: warnings.length,
     checks,
+    awardRecovery,
   });
 });
 
@@ -9704,17 +9783,22 @@ app.use((req: Request, res: Response) => {
 export { app };
 
 export function startServer() {
-  return app.listen(PORT, () => {
-  console.log(`🚀 NVF Award System API running on port ${PORT}`);
-  console.log(`📍 Health: GET http://localhost:${PORT}/ingest/health`);
-  console.log(`📍 Ingest CDR: POST http://localhost:${PORT}/ingest/cdr`);
-  console.log(`📍 Spend: POST http://localhost:${PORT}/spend`);
-  console.log(`📍 Spend (identity): POST http://localhost:${PORT}/spend/me`);
-  console.log(`📍 Wallet Query: GET http://localhost:${PORT}/wallet/:uid`);
-  console.log(`📍 Wallet Query (identity): GET http://localhost:${PORT}/wallet/me`);
-  console.log(`📍 Transactions: GET http://localhost:${PORT}/transactions`);
-});
-
+  const server = app.listen(PORT, () => {
+    console.log(`🚀 NVF Award System API running on port ${PORT}`);
+    console.log(`📍 Health: GET http://localhost:${PORT}/ingest/health`);
+    console.log(`📍 Ingest CDR: POST http://localhost:${PORT}/ingest/cdr`);
+    console.log(`📍 Spend: POST http://localhost:${PORT}/spend`);
+    console.log(`📍 Spend (identity): POST http://localhost:${PORT}/spend/me`);
+    console.log(`📍 Wallet Query: GET http://localhost:${PORT}/wallet/:uid`);
+    console.log(`📍 Wallet Query (identity): GET http://localhost:${PORT}/wallet/me`);
+    console.log(`📍 Transactions: GET http://localhost:${PORT}/transactions`);
+    const stopAwardRecovery = startAwardTransactionRecovery({
+      treasurySigner,
+      settleReservationFromCdr,
+    });
+    server.once('close', stopAwardRecovery);
+  });
+  return server;
 }
 
 if (require.main === module) {

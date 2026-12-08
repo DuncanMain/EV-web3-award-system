@@ -76,11 +76,27 @@ type ReadinessCheck = {
   message: string;
 };
 
+type AwardRecoverySummary = {
+  status: 'available' | 'unavailable';
+  pendingCount: number | null;
+  oldestPendingAt: string | null;
+  treasury: 'clear' | 'waiting' | 'blocked' | 'unknown';
+  lastCheckedAt: string | null;
+};
+
+const treasuryRecoveryStatus: Record<AwardRecoverySummary['treasury'], string> = {
+  clear: 'Clear',
+  waiting: 'Waiting for an earlier transaction',
+  blocked: 'Blocked by an earlier transaction',
+  unknown: 'Check unavailable',
+};
+
 type ReadinessResponse = {
   status: 'ready' | 'ready_with_warnings' | 'not_ready';
   failedCount: number;
   warningCount: number;
   checks: ReadinessCheck[];
+  awardRecovery?: AwardRecoverySummary;
 };
 
 type PilotMetrics = {
@@ -677,6 +693,7 @@ export default function AdminDashboard({ baseUrl, externalToken, section }: Admi
   const showNewCountryPreview = newCountryPreviewCode.length === 2;
   const latestReport = reconciliationReports[0];
   const readinessStatus = readiness?.status || 'not_ready';
+  const awardRecovery = readiness?.awardRecovery;
   const isRulesTab = section === 'rules';
   const isOverviewTab = section === 'overview';
   const isAuditTab = section === 'audit';
@@ -1025,6 +1042,46 @@ export default function AdminDashboard({ baseUrl, externalToken, section }: Admi
             </p>
           )}
         </div>
+        )}
+
+        {isHealthTab && awardRecovery && (
+          <section className="admin-monitor-panel" aria-labelledby="award-recovery-heading">
+            <h5 id="award-recovery-heading" className="country-code-label">Award recovery</h5>
+            {awardRecovery.status === 'unavailable' ? (
+              <p className="subtle">Award recovery details are temporarily unavailable.</p>
+            ) : (
+              <div className="admin-readiness-list">
+                <div className="admin-readiness-row">
+                  <div>
+                    <strong>Pending awards</strong>
+                    <p className="subtle">{awardRecovery.pendingCount ?? 'Unavailable'}</p>
+                  </div>
+                </div>
+                <div className="admin-readiness-row">
+                  <div>
+                    <strong>Oldest pending since</strong>
+                    <p className="subtle">{awardRecovery.oldestPendingAt
+                      ? <time dateTime={awardRecovery.oldestPendingAt}>{new Date(awardRecovery.oldestPendingAt).toLocaleString()}</time>
+                      : awardRecovery.pendingCount === 0 ? 'None pending' : 'Unavailable'}</p>
+                  </div>
+                </div>
+                <div className="admin-readiness-row">
+                  <div>
+                    <strong>Treasury transaction queue</strong>
+                    <p className="subtle">{treasuryRecoveryStatus[awardRecovery.treasury]}</p>
+                  </div>
+                </div>
+                <div className="admin-readiness-row">
+                  <div>
+                    <strong>Last treasury check</strong>
+                    <p className="subtle">{awardRecovery.lastCheckedAt
+                      ? <time dateTime={awardRecovery.lastCheckedAt}>{new Date(awardRecovery.lastCheckedAt).toLocaleString()}</time>
+                      : 'Unavailable'}</p>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
         )}
 
         {isOverviewTab && (
