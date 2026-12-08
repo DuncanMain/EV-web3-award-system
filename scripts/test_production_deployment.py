@@ -404,7 +404,7 @@ class DeploymentHelperTests(unittest.TestCase):
 
     def test_compose_keeps_existing_automatic_entrypoint_and_shared_network(self):
         compose = (ROOT / "compose.production.yaml").read_text(encoding="utf-8")
-        self.assertIn("image: ghcr.io/zentrixlab/neverflat:latest", compose)
+        self.assertIn('image: "${NEVERFLAT_IMAGE:-ghcr.io/zentrixlab/neverflat:latest}"', compose)
         self.assertIn("      - .env", compose)
         self.assertIn("POSTGRES_DB: nvf_award", compose)
         self.assertIn("POSTGRES_USER: postgres", compose)
@@ -422,8 +422,8 @@ class DeploymentHelperTests(unittest.TestCase):
         self.assertIn("docker/build-push-action@v6", workflow)
         self.assertIn("appleboy/scp-action@v0.1.7", workflow)
         self.assertIn("appleboy/ssh-action@v1.2.0", workflow)
-        self.assertIn("docker compose -p neverflat -f compose.production.yaml pull app", workflow)
-        self.assertIn("docker compose -p neverflat -f compose.production.yaml up -d --no-deps app", workflow)
+        self.assertIn('docker pull "$CANDIDATE_IMAGE"', workflow)
+        self.assertIn('NEVERFLAT_IMAGE="$CANDIDATE_IMAGE" docker compose -p neverflat -f "$COMPOSE_FILE" up -d --no-deps --pull never app', workflow)
         self.assertIn("docker network inspect shared-proxy", workflow)
         self.assertIn("pg_dump --username=postgres --dbname=nvf_award", workflow)
         self.assertIn("pg_restore --list", workflow)

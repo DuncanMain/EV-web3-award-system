@@ -7,17 +7,16 @@ release dispatch or a repository approval file.
 
 ## Deployment status
 
-The current main baseline is merge commit
-62dda34ecd17bc2001434dc90f259862a9d47d1f. GitHub's latest successful
-automatic deployment is run 37936154795 on 9 October 2026. This review does not
-claim that this candidate has been deployed. Local verification uses disposable
-resources and never supplies live credentials or production data.
+Use the GitHub Actions run to identify the source commit and image digest for a
+release. Confirm the running image on the target when checking what went live.
+Local verification uses disposable resources.
 
 ## Automatic main-push deployment
 
 The production workflow is limited to a push on main and keeps a single serial
 build-and-deploy job. It checks out the commit, builds the existing Dockerfile,
-and pushes the existing latest and commit tags to GHCR. The Dockerfile
+and publishes a source commit tag to GitHub Container Registry (GHCR).
+Deployment uses the immutable image digest returned by that build. The Dockerfile
 pins both its build and runtime stages to `node:24.22.1-alpine`, so local
 container builds and production deployments use Node.js 24.22.1. The image
 includes the backend and frontend built with that version. The Dockerfile
@@ -31,7 +30,7 @@ The image therefore applies the repository migration chain before the API
 listens. The production Compose file keeps the existing database and app
 definition; the app-only command below does not start or recreate PostgreSQL.
 
-Before copying compose.production.yaml, the workflow makes a read-only SSH
+Before staging compose.production.yaml, the workflow makes an SSH target
 check. /root/neverflat must resolve to the canonical directory, .env must
 exist inside it, the existing neverflat-db labels must be neverflat|postgres,
 and any existing neverflat-app must be labelled neverflat|app. The existing
@@ -39,9 +38,9 @@ Compose destination must be a regular path inside the canonical directory.
 The check also verifies the Compose plugin and reads the existing shared-proxy
 network; it never creates that network.
 
-The deploy step validates the forwarded full source SHA, rechecks the
-canonical .env, compose file, database, app labels, and shared-proxy before
-removing legacy compose names or changing the target. It then creates a
+The deploy step validates the forwarded full source SHA and candidate digest.
+It rechecks the canonical .env, Compose paths, database, app labels, and
+shared-proxy. It then creates a
 mode-600 private dump of nvf_award from neverflat-db using the postgres role,
 and runs pg_restore --list against that dump before pulling or launching the
 new app. GHCR login uses a temporary DOCKER_CONFIG directory below
@@ -61,16 +60,15 @@ only proves provider acceptance rather than inbox delivery. Configure the
 recipient and channel through the authenticated admin alert settings route
 after deployment; provider credentials remain environment-only.
 
-After the backup is verified, the service operations are explicitly scoped to
-Neverflat:
-
-~~~bash
-docker compose -p neverflat -f compose.production.yaml pull app
-docker compose -p neverflat -f compose.production.yaml up -d --no-deps app
-~~~
-
-The workflow then polls the loopback /ingest/health endpoint with bounded
-timeouts. A failed health check fails the job without running a financial or
+After the backup is verified, the workflow pulls the pinned candidate and
+runs the recovery configuration check in a network-isolated container. Once
+the check passes, it promotes the staged Compose file and starts only the
+`app` service. It verifies the running container uses the candidate digest,
+then polls the loopback `/ingest/health` endpoint with bounded timeouts.
+A healthy launch saves the digest as `NEVERFLAT_IMAGE` in the target `.env`
+so later app restarts use the same image. The previously recorded digest
+remains the reference for an operator-led rollback.
+A failed health check fails the job without running a financial or
 admin smoke test. The workflow does not use --remove-orphans, start or
 recreate the database, mutate a different Compose project, or print the
 database dump or secret values. The backup is retained below
@@ -87,7 +85,7 @@ workflow logs:
   contract, and treasury address;
 - treasury signer source, API/admin credentials, identity header, and alert
   ownership; and
-- the provisioned test eMAID and partner smoke-test payloads.
+- the configured test identity for the service's read-only smoke checks.
 
 Keep the existing eMAID-to-wallet derivation salt, treasury identity, token
 contract, chain, signer, balances, awards, spends, receipts, reservations,
@@ -100,6 +98,28 @@ nvf_award, role postgres, named volume pgdata, app container neverflat-app,
 database container neverflat-db, and external network shared-proxy. The app
 binds to 127.0.0.1:3005; PostgreSQL is not published. The existing target
 environment and secret resolver remain the source of truth.
+
+### First rollout with award recovery
+
+Verify the service locally with a synthetic charge detail record (CDR), a
+disposable database, and a local test chain. Check award recovery after restart,
+one wallet credit, one signed discount receipt for the original reservation,
+and the same result on replay.
+Record the digest of the running production image before merging so the
+previous release is identifiable if a rollback is needed.
+
+Set `ENABLE_AWARD_TRANSACTION_RECOVERY=true` in the protected target `.env`.
+Set `AWARD_RECOVERY_ENCRYPTION_KEYS` to a single-quoted JSON object mapping
+key IDs to base64-encoded, randomly generated 32-byte keys.
+Set `AWARD_RECOVERY_ACTIVE_KEY_ID` to an ID in that object. Keep the keys in
+target-controlled secret storage and retain each previous key while any
+unfinished recovery record still uses it. Keep the treasury signer stable
+while its transactions are pending.
+
+The candidate runs `node dist/checkAwardRecoveryConfig.js --require-enabled`
+before starting the app. The check reads the target configuration and reports
+only a status code. Missing keys, an invalid active key, or recovery being
+off block the rollout while the current app continues running.
 
 ## Migration and backup boundary
 
@@ -115,6 +135,8 @@ configured `ADMIN_ALERT_RECIPIENT`/`ADMIN_EMAIL`; set the owner recipient
 through the authenticated admin settings route after deployment. Migration
 023 covers durable prepared context, approval funding attempts, immutable
 settlement context, the treasury lease table, and nonce uniqueness.
+Migration `026_add_award_transaction_recovery` adds encrypted recovery fields
+to the treasury lease table and preserves existing transaction records.
 When an existing `ADMIN_ALERT_WEBHOOK_URL` is present and no explicit channel
 is selected, migration 024 preserves the legacy `webhook` channel. Selecting
 `both` requires both the webhook and email providers to be configured before
@@ -166,7 +188,8 @@ preservation, partner delivery, or live chain state.
 If the new app fails health or readiness, retain the image, logs, backup
 manifest, migration output, and RPC/transaction evidence. Stop the app through
 the target's normal operator process and use a compatible image only after
-checking schema and pending financial operations. Do not roll back the
+checking schema and pending financial operations. Use the previous known-good
+image digest when selecting the rollback image. Do not roll back the
 database over chain activity, delete audit rows, rewrite wallet mappings,
 submit a compensating transfer, or blindly replay an unknown operation.
 
@@ -174,3 +197,6 @@ An older image may not understand active-wallet selection or transaction
 reliability state. A rollback therefore requires a reviewed schema/data
 compatibility decision and reconciliation of any saved transaction hash,
 nonce, reservation, or settlement context before writers reopen.
+To pause award recovery, use the normal operator process to set
+`ENABLE_AWARD_TRANSACTION_RECOVERY=false` and restart the app. Keep the stored
+keys and unresolved operations available for reconciliation and resumption.

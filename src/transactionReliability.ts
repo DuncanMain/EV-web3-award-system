@@ -1,12 +1,17 @@
 import { ethers } from 'ethers';
 import {
+  decryptAwardRecoveryTransaction,
+  isAwardTransactionRecoveryCaptureEnabled,
   TreasuryTransactionPreparationError,
   TreasuryTransactions,
   TreasuryTransactionTargetType,
 } from './database/service';
+import type { TreasuryTransactionLeaseRecord } from './database/service';
+import { canonicalTokenAmount, requireCanonicalTransactionHash } from './database/tokenOperation';
 import {
   extractRpcDiagnostic,
   isTransientRpcReadError,
+  withNullableRpcReadRetry,
   withRpcReadRetry,
 } from './rpcProvider';
 import type {
@@ -34,6 +39,31 @@ export interface TransactionReliabilityResult {
   context: PreparedTransactionContext;
   broadcasted: boolean;
   alreadyPrepared: boolean;
+}
+
+export interface ReplaySavedAwardTransactionRequest {
+  operationKey: string;
+  txHash: string;
+  provider: ethers.Provider;
+  signerAddress: string;
+  chainId: string | number;
+  tokenContractAddress: string;
+  recipient: string;
+  amountUnits: ethers.BigNumberish;
+}
+
+export type ReplaySavedAwardTransactionOutcome =
+  | 'pending'
+  | 'review'
+  | 'sent'
+  | 'receipt_present'
+  | 'no_movement';
+
+export interface ReplaySavedAwardTransactionResult {
+  outcome: ReplaySavedAwardTransactionOutcome;
+  txHash: string;
+  retryable: boolean;
+  reasonCode?: string;
 }
 
 export class TransactionReliabilityError extends Error {
@@ -339,6 +369,7 @@ export async function prepareAndBroadcastTransaction(
       'APPROVAL_PREPARATION_TERMINAL_STATE',
       'APPROVAL_FUNDING_ATTEMPT_MISMATCH',
       'APPROVAL_FUNDING_TX_HASH_MISMATCH',
+      'AWARD_RECOVERY_CAPTURE_FAILED',
     ];
     const permanentPreparationCode = error instanceof TreasuryTransactionPreparationError
       ? permanentPreparationCodes.find(code => code === preparationCode)
@@ -432,5 +463,370 @@ export async function prepareAndBroadcastTransaction(
       // review-state update is temporarily unavailable.
     }
     throw new TransactionReliabilityError(diagnostic);
+  }
+}
+
+const AWARD_TRANSFER_INTERFACE = new ethers.Interface(['function transfer(address to,uint256 amount)']);
+const AWARD_RECOVERY_READ_RETRY = { maxAttempts: 3, timeoutMs: 5_000, delayMs: 100 };
+
+function replayHash(value: unknown): string | undefined {
+  try {
+    return requireCanonicalTransactionHash(value, 'saved award transaction hash');
+  } catch {
+    return undefined;
+  }
+}
+
+function replayAddress(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  try {
+    return ethers.getAddress(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function replayAmount(value: unknown): bigint | undefined {
+  try {
+    const amount = BigInt(String(value));
+    return amount >= 0n ? amount : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function replayResult(
+  outcome: ReplaySavedAwardTransactionOutcome,
+  txHash: string,
+  retryable: boolean,
+  reasonCode?: string,
+): ReplaySavedAwardTransactionResult {
+  return {
+    outcome,
+    txHash,
+    retryable,
+    ...(reasonCode ? { reasonCode } : {}),
+  };
+}
+
+function replayDiagnostic(
+  stage: TransactionDiagnosticStage,
+  errorCode: string,
+  txHash: string,
+  nonce: number,
+  retryable: boolean,
+  category: TransactionDiagnosticCategory,
+): TransactionDiagnostic {
+  return diagnosticFor(stage, errorCode, undefined, {
+    savedHash: txHash,
+    nonce,
+    retryable,
+    category,
+  });
+}
+
+async function bestEffortMarkRecoveryUnknown(
+  operationKey: string,
+  txHash: string,
+  nonce: number,
+  errorCode: string,
+  retryable: boolean,
+): Promise<void> {
+  try {
+    await TreasuryTransactions.markUnknown(
+      operationKey,
+      replayDiagnostic('broadcast', errorCode, txHash, nonce, retryable, 'confirmation_pending'),
+    );
+  } catch {
+    // The saved hash remains the no-replacement recovery identity if the
+    // diagnostic state write is temporarily unavailable.
+  }
+}
+
+function savedAwardIntentMatches(
+  request: ReplaySavedAwardTransactionRequest,
+  recovery: NonNullable<Awaited<ReturnType<typeof TreasuryTransactions.getAwardRecoveryForReplay>>>,
+  tokenContractAddress: string,
+  recipient: string,
+  amountUnits: bigint,
+): boolean {
+  const lease = recovery.lease;
+  const operation = recovery.operation;
+  const context = lease.tx_context;
+  if (!operation
+    || operation.operation_type !== 'award'
+    || !['submitting', 'submitted', 'unknown'].includes(operation.status)
+    || !context) return false;
+  const leaseHash = replayHash(lease.tx_hash);
+  if (!leaseHash || (operation.tx_hash && replayHash(operation.tx_hash) !== leaseHash)) return false;
+  if (replayAddress(operation.wallet_address)?.toLowerCase() !== recipient.toLowerCase()) return false;
+  const canonicalAmount = canonicalTokenAmount(operation.amount);
+  if (!canonicalAmount || canonicalAmount.units <= 0n) return false;
+  let persistedAmount: bigint;
+  try {
+    persistedAmount = ethers.parseUnits(canonicalAmount.decimal, 18);
+  } catch {
+    return false;
+  }
+  if (persistedAmount !== amountUnits) return false;
+
+  const expectedChain = String(request.chainId);
+  const expectedSigner = replayAddress(request.signerAddress);
+  const persistedSigner = replayAddress(context.signerAddress);
+  const persistedTo = replayAddress(context.to);
+  const leaseSigner = replayAddress(lease.signer_address);
+  if (!expectedSigner || !persistedSigner || !leaseSigner || !persistedTo) return false;
+  if (lease.chain_id !== expectedChain
+    || context.chainId !== expectedChain
+    || leaseSigner.toLowerCase() !== expectedSigner.toLowerCase()
+    || persistedSigner.toLowerCase() !== expectedSigner.toLowerCase()
+    || persistedTo.toLowerCase() !== tokenContractAddress.toLowerCase()
+    || String(context.value || '0') !== '0') return false;
+
+  const assetContext = operation.intent_context?.assetContext;
+  if (!assetContext || typeof assetContext !== 'object') return false;
+  const asset = assetContext as Record<string, unknown>;
+  const assetContract = replayAddress(asset.tokenContractAddress);
+  const assetSigner = replayAddress(asset.signerAddress);
+  if (!assetContract || !assetSigner
+    || assetContract.toLowerCase() !== tokenContractAddress.toLowerCase()
+    || String(asset.chainId) !== expectedChain
+    || assetSigner.toLowerCase() !== expectedSigner.toLowerCase()) return false;
+
+  const expectedData = AWARD_TRANSFER_INTERFACE.encodeFunctionData('transfer', [recipient, amountUnits]);
+  return (context.data || '0x').toLowerCase() === expectedData.toLowerCase();
+}
+
+function transactionMatchesSavedAward(
+  transaction: ethers.TransactionResponse,
+  rawTransaction: string,
+  request: ReplaySavedAwardTransactionRequest,
+  txHash: string,
+  tokenContractAddress: string,
+  recipient: string,
+  amountUnits: bigint,
+  nonce: number,
+): boolean {
+  const expectedData = AWARD_TRANSFER_INTERFACE.encodeFunctionData('transfer', [recipient, amountUnits]);
+  const transactionHash = replayHash(transaction.hash);
+  const transactionTo = transaction.to ? replayAddress(transaction.to) : undefined;
+  const transactionFrom = replayAddress(transaction.from);
+  if (transactionHash !== txHash
+    || !transactionFrom
+    || transactionFrom.toLowerCase() !== request.signerAddress.toLowerCase()
+    || !transactionTo
+    || transactionTo.toLowerCase() !== tokenContractAddress.toLowerCase()
+    || transaction.data.toLowerCase() !== expectedData.toLowerCase()
+    || transaction.value !== 0n
+    || Number(transaction.nonce) !== nonce) return false;
+  if (transaction.chainId !== undefined && String(transaction.chainId) !== String(request.chainId)) return false;
+  // Keep this comparison explicit: the decrypted bytes are the only payload
+  // that may be submitted, even if a provider reconstructs an equivalent
+  // transaction object.
+  return ethers.keccak256(rawTransaction) === txHash;
+}
+
+/**
+ * Replays the exact encrypted bytes for an unresolved ordinary award.  This
+ * path never signs, changes nonce, or submits a replacement.  A null receipt
+ * plus a missing transaction is the only state in which the exact bytes are
+ * sent; every read/send ambiguity remains pending for a later claim.
+ */
+export async function replaySavedAwardTransaction(
+  request: ReplaySavedAwardTransactionRequest,
+): Promise<ReplaySavedAwardTransactionResult> {
+  const suppliedHash = replayHash(request.txHash);
+  const resultHash = suppliedHash || (typeof request.txHash === 'string' ? request.txHash.trim().slice(0, 66).toLowerCase() : '');
+  if (!isAwardTransactionRecoveryCaptureEnabled()) {
+    return replayResult('review', resultHash, false, 'AWARD_RECOVERY_DISABLED');
+  }
+  if (!suppliedHash) return replayResult('review', resultHash, false, 'AWARD_RECOVERY_HASH_INVALID');
+
+  const tokenContractAddress = replayAddress(request.tokenContractAddress);
+  const recipient = replayAddress(request.recipient);
+  const signerAddress = replayAddress(request.signerAddress);
+  const amountUnits = replayAmount(request.amountUnits);
+  if (!tokenContractAddress || !recipient || !signerAddress || amountUnits === undefined || amountUnits <= 0n) {
+    return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_EXPECTED_INTENT_INVALID');
+  }
+  const expectedChain = String(request.chainId);
+  if (!/^\d+$/.test(expectedChain)) {
+    return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_CHAIN_INVALID');
+  }
+
+  let recovery: Awaited<ReturnType<typeof TreasuryTransactions.getAwardRecoveryForReplay>>;
+  try {
+    recovery = await TreasuryTransactions.getAwardRecoveryForReplay(request.operationKey);
+  } catch {
+    return replayResult('pending', suppliedHash, true, 'AWARD_RECOVERY_STATE_UNAVAILABLE');
+  }
+  if (!recovery) return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_NOT_FOUND');
+  const savedHash = replayHash(recovery.lease.tx_hash);
+  if (!savedHash || savedHash !== suppliedHash) {
+    return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_HASH_MISMATCH');
+  }
+  if (recovery.recoveryCompletedAt) {
+    return replayResult('receipt_present', suppliedHash, false, 'AWARD_RECOVERY_ALREADY_COMPLETED');
+  }
+  if (!['prepared', 'submitted', 'unknown'].includes(recovery.lease.status)) {
+    return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_TERMINAL_STATE');
+  }
+  if (!recovery.recoveryKeyId
+    || !recovery.recoveryIv
+    || !recovery.recoveryAuthTag
+    || !recovery.recoveryCiphertext) {
+    return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_BYTES_UNAVAILABLE');
+  }
+  if (!savedAwardIntentMatches(
+    { ...request, signerAddress },
+    recovery,
+    tokenContractAddress,
+    recipient,
+    amountUnits,
+  )) {
+    return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_INTENT_MISMATCH');
+  }
+
+  const nonce = Number(recovery.lease.nonce);
+  if (!Number.isSafeInteger(nonce) || nonce < 0) {
+    return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_NONCE_INVALID');
+  }
+
+  // Check the original hash's receipt before decrypting or sending anything.
+  let receipt: ethers.TransactionReceipt | null;
+  try {
+    receipt = await withNullableRpcReadRetry(
+      () => request.provider.getTransactionReceipt(suppliedHash),
+      AWARD_RECOVERY_READ_RETRY,
+    );
+  } catch {
+    return replayResult('pending', suppliedHash, true, 'AWARD_RECOVERY_RECEIPT_READ_UNAVAILABLE');
+  }
+  if (receipt) {
+    const receiptHash = replayHash((receipt as unknown as { hash?: unknown; transactionHash?: unknown }).hash)
+      || replayHash((receipt as unknown as { transactionHash?: unknown }).transactionHash);
+    // A receipt without an exact hash is not evidence for this lease.  In
+    // particular, never mark a reverted receipt or clear recovery state from
+    // a provider object that omits/rewrites its transaction identity.
+    if (!receiptHash || receiptHash !== suppliedHash) {
+      return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_RECEIPT_HASH_MISMATCH');
+    }
+    if (receipt.status === null || receipt.status === undefined) {
+      return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_RECEIPT_STATUS_INVALID');
+    }
+    const status = Number(receipt.status);
+    if (status === 1) {
+      try { await TreasuryTransactions.markSubmitted(request.operationKey, suppliedHash); } catch { /* retry-safe */ }
+      return replayResult('receipt_present', suppliedHash, false);
+    }
+    if (status === 0) {
+      const diagnostic = replayDiagnostic('receipt', 'AWARD_TRANSACTION_REVERTED', suppliedHash, nonce, false, 'review_required');
+      let failedLease: TreasuryTransactionLeaseRecord | undefined;
+      try {
+        failedLease = await TreasuryTransactions.markFailed(request.operationKey, diagnostic);
+      } catch {
+        // Keep the recovery due until the definitive no-movement marker is
+        // durable; clearing its payload before that marker would hide a
+        // reservation handoff that still needs review.
+      }
+      if (failedLease?.status === 'failed') {
+        try { await TreasuryTransactions.completeAwardRecovery(request.operationKey); } catch { /* bounded cleanup can retry */ }
+      }
+      return replayResult('no_movement', suppliedHash, false, 'AWARD_TRANSACTION_REVERTED');
+    }
+    return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_RECEIPT_STATUS_INVALID');
+  }
+
+  let rawTransaction: string;
+  try {
+    rawTransaction = decryptAwardRecoveryTransaction({
+      keyId: recovery.recoveryKeyId,
+      iv: recovery.recoveryIv,
+      authTag: recovery.recoveryAuthTag,
+      ciphertext: recovery.recoveryCiphertext,
+    });
+  } catch (error) {
+    const code = error instanceof Error && error.message === 'AWARD_RECOVERY_KEY_UNAVAILABLE'
+      ? 'AWARD_RECOVERY_KEY_UNAVAILABLE'
+      : 'AWARD_RECOVERY_PAYLOAD_INVALID';
+    return replayResult('review', suppliedHash, false, code);
+  }
+
+  let parsed: ethers.Transaction;
+  try {
+    parsed = ethers.Transaction.from(rawTransaction);
+  } catch {
+    return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_PAYLOAD_INVALID');
+  }
+  const expectedData = AWARD_TRANSFER_INTERFACE.encodeFunctionData('transfer', [recipient, amountUnits]);
+  const parsedFrom = parsed.from ? replayAddress(parsed.from) : undefined;
+  const parsedTo = parsed.to ? replayAddress(parsed.to) : undefined;
+  const context = recovery.lease.tx_context;
+  if (ethers.keccak256(rawTransaction) !== suppliedHash
+    || !parsedFrom
+    || parsedFrom.toLowerCase() !== signerAddress.toLowerCase()
+    || parsedTo?.toLowerCase() !== tokenContractAddress.toLowerCase()
+    || String(parsed.chainId) !== expectedChain
+    || parsed.nonce !== nonce
+    || parsed.value !== 0n
+    || parsed.data.toLowerCase() !== expectedData.toLowerCase()
+    || !context
+    || context.chainId !== expectedChain
+    || context.signerAddress.toLowerCase() !== signerAddress.toLowerCase()
+    || context.nonce !== nonce
+    || context.to.toLowerCase() !== tokenContractAddress.toLowerCase()
+    || (context.data || '0x').toLowerCase() !== expectedData.toLowerCase()
+    || String(context.value || '0') !== '0') {
+    return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_PAYLOAD_INTENT_MISMATCH');
+  }
+
+  let existingTransaction: ethers.TransactionResponse | null;
+  try {
+    existingTransaction = await withNullableRpcReadRetry(
+      () => request.provider.getTransaction(suppliedHash),
+      AWARD_RECOVERY_READ_RETRY,
+    );
+  } catch {
+    return replayResult('pending', suppliedHash, true, 'AWARD_RECOVERY_TRANSACTION_READ_UNAVAILABLE');
+  }
+  if (existingTransaction) {
+    if (!transactionMatchesSavedAward(
+      existingTransaction,
+      rawTransaction,
+      { ...request, signerAddress },
+      suppliedHash,
+      tokenContractAddress,
+      recipient,
+      amountUnits,
+      nonce,
+    )) {
+      return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_CHAIN_INTENT_MISMATCH');
+    }
+    return replayResult('pending', suppliedHash, true, 'AWARD_RECOVERY_TRANSACTION_PENDING');
+  }
+
+  try {
+    const response = await request.provider.broadcastTransaction(rawTransaction);
+    const responseHash = replayHash(response.hash);
+    if (!responseHash || responseHash !== suppliedHash) {
+      await bestEffortMarkRecoveryUnknown(
+        request.operationKey,
+        suppliedHash,
+        nonce,
+        'AWARD_RECOVERY_BROADCAST_HASH_MISMATCH',
+        false,
+      );
+      return replayResult('review', suppliedHash, false, 'AWARD_RECOVERY_BROADCAST_HASH_MISMATCH');
+    }
+    try {
+      await TreasuryTransactions.markSubmitted(request.operationKey, suppliedHash);
+    } catch {
+      await bestEffortMarkRecoveryUnknown(request.operationKey, suppliedHash, nonce, 'AWARD_RECOVERY_STATE_WRITE_UNAVAILABLE', true);
+      return replayResult('sent', suppliedHash, true, 'AWARD_RECOVERY_STATE_WRITE_UNAVAILABLE');
+    }
+    return replayResult('sent', suppliedHash, false);
+  } catch {
+    await bestEffortMarkRecoveryUnknown(request.operationKey, suppliedHash, nonce, 'AWARD_RECOVERY_BROADCAST_UNKNOWN', true);
+    return replayResult('pending', suppliedHash, true, 'AWARD_RECOVERY_BROADCAST_UNKNOWN');
   }
 }

@@ -221,6 +221,12 @@ async function runMigrations() {
     await migrateAdminCorrectionAnnotations(db);
     console.log('[Migration] 025: Admin correction annotations are present');
 
+    // Migration 026: opt-in encrypted signed-byte recovery for ordinary
+    // awards.  The columns are nullable and do not alter older leases.
+    const { up: migrateAwardTransactionRecovery } = await import('./migrations/026_add_award_transaction_recovery');
+    await migrateAwardTransactionRecovery(db);
+    console.log('[Migration] 026: Award transaction recovery state is present');
+
     console.log('[Migration] All migrations completed successfully');
   } catch (err) {
     console.error('[Migration] Error:', err);

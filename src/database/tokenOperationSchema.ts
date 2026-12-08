@@ -4,6 +4,7 @@ export const TOKEN_OPERATIONS_TABLE = 'token_operations';
 export const APPROVAL_PREPARATIONS_TABLE = 'approval_preparations';
 export const TREASURY_TRANSACTION_LEASES_TABLE = 'treasury_transaction_leases';
 export const TREASURY_TRANSACTION_SIGNER_NONCE_INDEX = 'treasury_transaction_leases_signer_nonce_unique';
+export const TREASURY_AWARD_RECOVERY_DUE_INDEX = 'treasury_transaction_leases_award_recovery_due_idx';
 /**
  * Nullable physical charging-session provenance. It is deliberately separate
  * from session_id, which remains the historical CDR/idempotency key field.
@@ -294,6 +295,38 @@ export async function ensureTreasuryTransactionTables(db: QueryableKnex): Promis
   await db.raw(
     `create unique index if not exists "${TREASURY_TRANSACTION_SIGNER_NONCE_INDEX}" `
       + `on "${TREASURY_TRANSACTION_LEASES_TABLE}" (chain_id, lower(signer_address), nonce)`,
+  );
+}
+
+/**
+ * Add the private, nullable ordinary-award recovery envelope and its bounded
+ * worker lease.  This is separate from the shared nonce-table repair so the
+ * 023 reliability migration does not silently enable capture for old rows.
+ */
+export async function ensureAwardTransactionRecoveryColumns(db: QueryableKnex): Promise<void> {
+  if (!(await db.schema.hasTable(TREASURY_TRANSACTION_LEASES_TABLE))) {
+    throw new Error(`AWARD_RECOVERY_SCHEMA_REQUIRED: ${TREASURY_TRANSACTION_LEASES_TABLE} table is missing`);
+  }
+  const additions: Array<[string, (table: Knex.AlterTableBuilder) => void]> = [
+    ['award_recovery_key_id', table => table.string('award_recovery_key_id', 120).nullable()],
+    ['award_recovery_iv', table => table.string('award_recovery_iv', 32).nullable()],
+    ['award_recovery_auth_tag', table => table.string('award_recovery_auth_tag', 32).nullable()],
+    ['award_recovery_ciphertext', table => table.text('award_recovery_ciphertext').nullable()],
+    ['award_recovery_next_at', table => table.timestamp('award_recovery_next_at').nullable()],
+    ['award_recovery_lease_until', table => table.timestamp('award_recovery_lease_until').nullable()],
+    ['award_recovery_completed_at', table => table.timestamp('award_recovery_completed_at').nullable()],
+    ['award_recovery_attempts', table => table.integer('award_recovery_attempts').notNullable().defaultTo(0)],
+  ];
+  for (const [column, add] of additions) {
+    if (!(await db.schema.hasColumn(TREASURY_TRANSACTION_LEASES_TABLE, column))) {
+      await db.schema.alterTable(TREASURY_TRANSACTION_LEASES_TABLE, add);
+    }
+  }
+  await db.raw(
+    `create index if not exists "${TREASURY_AWARD_RECOVERY_DUE_INDEX}" `
+      + `on "${TREASURY_TRANSACTION_LEASES_TABLE}" (award_recovery_next_at, award_recovery_lease_until) `
+      + `where target_type = 'token_operation' and award_recovery_ciphertext is not null `
+      + `and award_recovery_completed_at is null`,
   );
 }
 

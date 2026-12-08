@@ -1,3 +1,4 @@
+import { createCipheriv, createDecipheriv, randomBytes } from 'crypto';
 import { getDatabase } from './connection';
 import type { Knex } from 'knex';
 import {
@@ -328,6 +329,180 @@ function decimalUnits(value: unknown): bigint {
 
 export type TreasuryTransactionTargetType = 'token_operation' | 'approval_funding' | 'standalone';
 
+/**
+ * Ordinary-award recovery is deliberately opt-in.  The flag is read at the
+ * point of capture/claim so a process restart cannot accidentally inherit a
+ * stale module-level decision.
+ */
+export const AWARD_TRANSACTION_RECOVERY_FLAG = 'ENABLE_AWARD_TRANSACTION_RECOVERY';
+export const AWARD_RECOVERY_ENCRYPTION_KEYS_ENV = 'AWARD_RECOVERY_ENCRYPTION_KEYS';
+export const AWARD_RECOVERY_ACTIVE_KEY_ID_ENV = 'AWARD_RECOVERY_ACTIVE_KEY_ID';
+export const AWARD_RECOVERY_INITIAL_GRACE_MS = 30 * 1_000;
+export const AWARD_RECOVERY_LEASE_MS = 5 * 60 * 1_000;
+export const AWARD_RECOVERY_RETRY_MS = 5 * 60 * 1_000;
+
+const AWARD_RECOVERY_AAD = Buffer.from('neverflat-award-recovery:v1', 'utf8');
+const AWARD_RECOVERY_KEY_BYTES = 32;
+
+export interface EncryptedAwardRecoveryPayload {
+  keyId: string;
+  iv: string;
+  authTag: string;
+  ciphertext: string;
+}
+
+export interface AwardRecoveryLeaseRecord {
+  lease: TreasuryTransactionLeaseRecord;
+  recoveryKeyId?: string | null;
+  recoveryIv?: string | null;
+  recoveryAuthTag?: string | null;
+  recoveryCiphertext?: string | null;
+  recoveryNextAt?: Date | string | null;
+  recoveryLeaseUntil?: Date | string | null;
+  recoveryCompletedAt?: Date | string | null;
+  recoveryAttempts?: number | string | null;
+  operation?: TokenOperationRecord;
+}
+
+export type AwardRecoveryReadinessStatus = 'available' | 'unavailable';
+export type AwardRecoveryTreasuryStatus = 'clear' | 'waiting' | 'blocked' | 'unknown';
+
+export interface AwardRecoveryReadinessSnapshot {
+  status: AwardRecoveryReadinessStatus;
+  pendingCount: number | null;
+  oldestPendingAt: string | null;
+  treasury: AwardRecoveryTreasuryStatus;
+  lastCheckedAt: string | null;
+}
+
+export interface AwardRecoveryReadinessRequest {
+  chainId: string | number;
+  signerAddress: string;
+  getPendingNonce: () => Promise<number>;
+}
+
+export function isAwardTransactionRecoveryCaptureEnabled(): boolean {
+  return process.env[AWARD_TRANSACTION_RECOVERY_FLAG]?.trim().toLowerCase() === 'true';
+}
+
+function strictBase64(value: unknown, expectedBytes: number): Buffer | undefined {
+  if (typeof value !== 'string' || !value || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return undefined;
+  let decoded: Buffer;
+  try {
+    decoded = Buffer.from(value, 'base64');
+  } catch {
+    return undefined;
+  }
+  if (decoded.length !== expectedBytes) return undefined;
+  const canonical = decoded.toString('base64').replace(/=+$/, '');
+  return canonical === value.replace(/=+$/, '') ? decoded : undefined;
+}
+
+function awardRecoveryKeyring(): Map<string, Buffer> {
+  const configured = process.env[AWARD_RECOVERY_ENCRYPTION_KEYS_ENV]?.trim();
+  if (!configured) throw new Error('AWARD_RECOVERY_ENCRYPTION_CONFIG_INVALID');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(configured);
+  } catch {
+    throw new Error('AWARD_RECOVERY_ENCRYPTION_CONFIG_INVALID');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('AWARD_RECOVERY_ENCRYPTION_CONFIG_INVALID');
+  }
+  const keyring = new Map<string, Buffer>();
+  for (const [keyId, encoded] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!/^[A-Za-z0-9_.:-]{1,120}$/.test(keyId)) {
+      throw new Error('AWARD_RECOVERY_ENCRYPTION_CONFIG_INVALID');
+    }
+    const key = strictBase64(encoded, AWARD_RECOVERY_KEY_BYTES);
+    if (!key) throw new Error('AWARD_RECOVERY_ENCRYPTION_CONFIG_INVALID');
+    keyring.set(keyId, key);
+  }
+  if (keyring.size === 0) throw new Error('AWARD_RECOVERY_ENCRYPTION_CONFIG_INVALID');
+  return keyring;
+}
+
+function activeAwardRecoveryKey(): { keyId: string; key: Buffer } {
+  const keyId = process.env[AWARD_RECOVERY_ACTIVE_KEY_ID_ENV]?.trim();
+  if (!keyId || !/^[A-Za-z0-9_.:-]{1,120}$/.test(keyId)) {
+    throw new Error('AWARD_RECOVERY_ACTIVE_KEY_INVALID');
+  }
+  const key = awardRecoveryKeyring().get(keyId);
+  if (!key) throw new Error('AWARD_RECOVERY_ACTIVE_KEY_UNAVAILABLE');
+  return { keyId, key };
+}
+
+/**
+ * Validate the complete configured recovery keyring without returning key
+ * material.  The rollout preflight uses this exact parser before migrations;
+ * encryption continues to call the same active-key resolver below.
+ */
+export function validateAwardTransactionRecoveryConfiguration(): void {
+  activeAwardRecoveryKey();
+}
+
+/** Encrypt signed bytes without ever including them in diagnostics/results. */
+export function encryptAwardRecoveryTransaction(rawTransaction: string): EncryptedAwardRecoveryPayload {
+  if (typeof rawTransaction !== 'string'
+    || !/^0x[0-9a-fA-F]+$/.test(rawTransaction)
+    || rawTransaction.length % 2 !== 0) {
+    throw new Error('AWARD_RECOVERY_SIGNED_BYTES_INVALID');
+  }
+  const { keyId, key } = activeAwardRecoveryKey();
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(AWARD_RECOVERY_AAD);
+  const ciphertext = Buffer.concat([
+    cipher.update(Buffer.from(rawTransaction.slice(2), 'hex')),
+    cipher.final(),
+  ]);
+  return {
+    keyId,
+    iv: iv.toString('base64'),
+    authTag: cipher.getAuthTag().toString('base64'),
+    ciphertext: ciphertext.toString('base64'),
+  };
+}
+
+/** Decrypt only for the exact replay path; callers must validate the result. */
+export function decryptAwardRecoveryTransaction(payload: {
+  keyId?: unknown;
+  iv?: unknown;
+  authTag?: unknown;
+  ciphertext?: unknown;
+}): string {
+  if (typeof payload.keyId !== 'string' || !/^[A-Za-z0-9_.:-]{1,120}$/.test(payload.keyId)) {
+    throw new Error('AWARD_RECOVERY_PAYLOAD_INVALID');
+  }
+  const key = awardRecoveryKeyring().get(payload.keyId);
+  if (!key) throw new Error('AWARD_RECOVERY_KEY_UNAVAILABLE');
+  const iv = strictBase64(payload.iv, 12);
+  const authTag = strictBase64(payload.authTag, 16);
+  if (!iv || !authTag || typeof payload.ciphertext !== 'string') {
+    throw new Error('AWARD_RECOVERY_PAYLOAD_INVALID');
+  }
+  let ciphertext: Buffer;
+  try {
+    ciphertext = Buffer.from(payload.ciphertext, 'base64');
+  } catch {
+    throw new Error('AWARD_RECOVERY_PAYLOAD_INVALID');
+  }
+  if (!ciphertext.length || ciphertext.toString('base64').replace(/=+$/, '')
+    !== payload.ciphertext.replace(/=+$/, '')) {
+    throw new Error('AWARD_RECOVERY_PAYLOAD_INVALID');
+  }
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(AWARD_RECOVERY_AAD);
+    decipher.setAuthTag(authTag);
+    const raw = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('hex');
+    return `0x${raw}`;
+  } catch {
+    throw new Error('AWARD_RECOVERY_PAYLOAD_INVALID');
+  }
+}
+
 export interface TreasuryTransactionPreparationRequest {
   operationKey: string;
   /** Durable movement row to update; defaults to operationKey. */
@@ -359,6 +534,23 @@ export const TREASURY_NONCE_LOCK_TIMEOUT_MS = 5_000;
  * retryable result; older prepared/unknown leases remain fail-closed gaps.
  */
 export const TREASURY_NONCE_BUSY_WINDOW_MS = 10_000;
+
+export type TreasuryNonceLeaseClassification = 'waiting' | 'blocked';
+
+/** Keep readiness and allocation on the same fresh-prepared/abandoned rule. */
+export function classifyTreasuryNonceLease(
+  status: string,
+  timestamp: Date | string | null | undefined,
+  now = Date.now(),
+): TreasuryNonceLeaseClassification {
+  const leaseAge = timestamp ? now - new Date(timestamp).getTime() : Number.POSITIVE_INFINITY;
+  return status === 'prepared'
+    && Number.isFinite(leaseAge)
+    && leaseAge >= 0
+    && leaseAge <= TREASURY_NONCE_BUSY_WINDOW_MS
+    ? 'waiting'
+    : 'blocked';
+}
 
 function normaliseLeaseAccessList(value: unknown): Array<[string, string[]]> {
   if (value === undefined || value === null) return [];
@@ -440,17 +632,215 @@ async function updateApprovalFundingParent(
     });
 }
 
+type InternalTreasuryLeaseRecord = TreasuryTransactionLeaseRecord & {
+  award_recovery_key_id?: string | null;
+  award_recovery_iv?: string | null;
+  award_recovery_auth_tag?: string | null;
+  award_recovery_ciphertext?: string | null;
+  award_recovery_next_at?: Date | string | null;
+  award_recovery_lease_until?: Date | string | null;
+  award_recovery_completed_at?: Date | string | null;
+  award_recovery_attempts?: number | string | null;
+};
+
+function publicTreasuryLease(record: InternalTreasuryLeaseRecord): TreasuryTransactionLeaseRecord {
+  return {
+    id: record.id,
+    operation_key: record.operation_key,
+    target_operation_key: record.target_operation_key,
+    target_type: record.target_type,
+    chain_id: record.chain_id,
+    signer_address: record.signer_address,
+    nonce: record.nonce,
+    tx_hash: record.tx_hash,
+    tx_context: record.tx_context,
+    status: record.status,
+    diagnostic_context: record.diagnostic_context,
+    error_message: record.error_message,
+    created_at: record.created_at,
+    updated_at: record.updated_at,
+  };
+}
+
+function readinessTimestamp(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  const parsed = value instanceof Date ? value : new Date(String(value));
+  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
+}
+
+function unavailableAwardRecoveryReadiness(
+  pendingCount: number | null = null,
+  oldestPendingAt: string | null = null,
+): AwardRecoveryReadinessSnapshot {
+  return {
+    status: 'unavailable',
+    pendingCount,
+    oldestPendingAt,
+    treasury: 'unknown',
+    lastCheckedAt: null,
+  };
+}
+
+async function readAwardRecoveryReadiness(
+  data: AwardRecoveryReadinessRequest,
+): Promise<AwardRecoveryReadinessSnapshot> {
+  const db = getDatabase();
+  if (!(await db.schema.hasTable('token_operations'))) {
+    return unavailableAwardRecoveryReadiness();
+  }
+
+  const hasLeaseTable = await db.schema.hasTable(TREASURY_TRANSACTION_LEASES_TABLE);
+  const hasRecoveryColumns = hasLeaseTable
+    && await db.schema.hasColumn(TREASURY_TRANSACTION_LEASES_TABLE, 'award_recovery_ciphertext')
+    && await db.schema.hasColumn(TREASURY_TRANSACTION_LEASES_TABLE, 'award_recovery_completed_at');
+
+  let pendingCount: number;
+  let oldestPendingAt: string | null;
+  try {
+    const pendingQuery = hasRecoveryColumns
+      ? await db.raw(
+        `select count(distinct o.operation_key)::int as pending_count,
+                min(o.created_at) as oldest_pending_at
+           from "token_operations" o
+           left join "${TREASURY_TRANSACTION_LEASES_TABLE}" l
+             on l.target_type = 'token_operation'
+            and coalesce(l.target_operation_key, l.operation_key) = o.operation_key
+            and l.status in ('prepared', 'submitted', 'unknown')
+            and l.award_recovery_ciphertext is not null
+            and l.award_recovery_completed_at is null
+          where o.operation_type = 'award'
+            and (
+              o.status in ('submitting', 'submitted', 'confirmed', 'unknown')
+              or (o.status = 'projected' and l.operation_key is not null)
+            )`,
+      )
+      : await db.raw(
+        `select count(*)::int as pending_count,
+                min(o.created_at) as oldest_pending_at
+           from "token_operations" o
+          where o.operation_type = 'award'
+            and o.status in ('submitting', 'submitted', 'confirmed', 'unknown')`,
+      );
+    const row = pendingQuery.rows?.[0] as { pending_count?: unknown; oldest_pending_at?: unknown } | undefined;
+    pendingCount = Number(row?.pending_count || 0);
+    oldestPendingAt = readinessTimestamp(row?.oldest_pending_at);
+  } catch {
+    return unavailableAwardRecoveryReadiness();
+  }
+
+  if (!hasLeaseTable) {
+    // Historical schemas can still expose the safe ordinary-award count, but
+    // cannot classify nonce contention without the shared lease journal.
+    return {
+      status: 'available',
+      pendingCount,
+      oldestPendingAt,
+      treasury: 'unknown',
+      lastCheckedAt: null,
+    };
+  }
+
+  let pendingNonce: number;
+  try {
+    pendingNonce = Number(await data.getPendingNonce());
+  } catch {
+    return {
+      status: 'available',
+      pendingCount,
+      oldestPendingAt,
+      treasury: 'unknown',
+      lastCheckedAt: null,
+    };
+  }
+  if (!Number.isSafeInteger(pendingNonce) || pendingNonce < 0) {
+    return {
+      status: 'available',
+      pendingCount,
+      oldestPendingAt,
+      treasury: 'unknown',
+      lastCheckedAt: null,
+    };
+  }
+
+  let unresolved: Pick<TreasuryTransactionLeaseRecord, 'nonce' | 'status' | 'created_at' | 'updated_at'> | undefined;
+  try {
+    unresolved = await db(TREASURY_TRANSACTION_LEASES_TABLE)
+      .where({ chain_id: String(data.chainId) })
+      .whereRaw('lower(signer_address) = lower(?)', [data.signerAddress])
+      .whereIn('status', ['prepared', 'unknown'])
+      .where('nonce', '>=', pendingNonce)
+      .orderBy('nonce', 'asc')
+      .first() as Pick<TreasuryTransactionLeaseRecord, 'nonce' | 'status' | 'created_at' | 'updated_at'> | undefined;
+  } catch {
+    return {
+      status: 'available',
+      pendingCount,
+      oldestPendingAt,
+      treasury: 'unknown',
+      lastCheckedAt: null,
+    };
+  }
+
+  let treasury: AwardRecoveryTreasuryStatus = 'clear';
+  if (unresolved) {
+    const leaseTimestamp = unresolved.updated_at || unresolved.created_at;
+    treasury = classifyTreasuryNonceLease(unresolved.status, leaseTimestamp);
+  }
+
+  return {
+    status: 'available',
+    pendingCount,
+    oldestPendingAt,
+    treasury,
+    lastCheckedAt: new Date().toISOString(),
+  };
+}
+
 /**
  * Durable nonce coordination shared by award, spend, and treasury gas
- * funding.  Signing happens while the chain/signer advisory lock is held;
- * the signed bytes are returned to the caller and are never stored.
+ * funding. Signing happens while the chain/signer advisory lock is held.
+ * Ordinary-award signed bytes, when explicitly enabled, are encrypted into
+ * private recovery columns in the same transaction as this lease; they are
+ * never returned in a lease, diagnostic, or public projection.
  */
 export const TreasuryTransactions = {
   async findByOperationKey(operationKey: string): Promise<TreasuryTransactionLeaseRecord | undefined> {
     const db = getDatabase();
-    return db(TREASURY_TRANSACTION_LEASES_TABLE)
+    const row = await db(TREASURY_TRANSACTION_LEASES_TABLE)
       .where({ operation_key: operationKey })
-      .first() as Promise<TreasuryTransactionLeaseRecord | undefined>;
+      .first() as InternalTreasuryLeaseRecord | undefined;
+    return row ? publicTreasuryLease(row) : undefined;
+  },
+
+  async getAwardRecoveryReadiness(
+    data: AwardRecoveryReadinessRequest,
+  ): Promise<AwardRecoveryReadinessSnapshot> {
+    return readAwardRecoveryReadiness(data);
+  },
+
+  /** Internal recovery lookup; encrypted columns never leave this boundary. */
+  async getAwardRecoveryForReplay(operationKey: string): Promise<AwardRecoveryLeaseRecord | undefined> {
+    const db = getDatabase();
+    const lease = await db(TREASURY_TRANSACTION_LEASES_TABLE)
+      .where({ operation_key: operationKey })
+      .first() as InternalTreasuryLeaseRecord | undefined;
+    if (!lease || lease.target_type !== 'token_operation') return undefined;
+    const targetKey = lease.target_operation_key || lease.operation_key;
+    const operation = await db('token_operations')
+      .where({ operation_key: targetKey })
+      .first() as TokenOperationRecord | undefined;
+    return {
+      lease: publicTreasuryLease(lease),
+      recoveryKeyId: lease.award_recovery_key_id,
+      recoveryIv: lease.award_recovery_iv,
+      recoveryAuthTag: lease.award_recovery_auth_tag,
+      recoveryCiphertext: lease.award_recovery_ciphertext,
+      recoveryNextAt: lease.award_recovery_next_at,
+      recoveryLeaseUntil: lease.award_recovery_lease_until,
+      recoveryCompletedAt: lease.award_recovery_completed_at,
+      recoveryAttempts: lease.award_recovery_attempts,
+      operation,
+    };
   },
 
   async prepare(data: TreasuryTransactionPreparationRequest): Promise<{
@@ -487,7 +877,7 @@ export const TreasuryTransactions = {
         })) {
           throw new TreasuryTransactionPreparationError('TREASURY_TRANSACTION_INTENT_MISMATCH');
         }
-        return { lease: existing, alreadyPrepared: true };
+        return { lease: publicTreasuryLease(existing), alreadyPrepared: true };
       }
 
       const pendingNonce = Number(await data.getPendingNonce());
@@ -503,11 +893,7 @@ export const TreasuryTransactions = {
         .first() as Pick<TreasuryTransactionLeaseRecord, 'operation_key' | 'nonce' | 'status' | 'created_at' | 'updated_at'> | undefined;
       if (unresolvedLease) {
         const leaseTimestamp = unresolvedLease.updated_at || unresolvedLease.created_at;
-        const leaseAge = leaseTimestamp ? Date.now() - new Date(leaseTimestamp).getTime() : Number.POSITIVE_INFINITY;
-        if (unresolvedLease.status === 'prepared'
-          && Number.isFinite(leaseAge)
-          && leaseAge >= 0
-          && leaseAge <= TREASURY_NONCE_BUSY_WINDOW_MS) {
+        if (classifyTreasuryNonceLease(unresolvedLease.status, leaseTimestamp) === 'waiting') {
           throw new TreasuryTransactionPreparationError(
             `TREASURY_NONCE_BUSY_RETRYABLE:${unresolvedLease.operation_key}:${unresolvedLease.nonce}:prepared`,
           );
@@ -543,6 +929,39 @@ export const TreasuryTransactions = {
         throw new TreasuryTransactionPreparationError('TREASURY_TRANSACTION_CONTEXT_MISMATCH');
       }
 
+      let currentTokenOperation: TokenOperationRecord | undefined;
+      if (data.targetType === 'token_operation') {
+        currentTokenOperation = await trx('token_operations')
+          .where({ operation_key: targetOperationKey })
+          .forUpdate()
+          .first() as TokenOperationRecord | undefined;
+        if (!currentTokenOperation) throw new TreasuryTransactionPreparationError('TOKEN_OPERATION_NOT_FOUND');
+        if (!['submitting', 'submitted', 'unknown'].includes(currentTokenOperation.status)) {
+          throw new TreasuryTransactionPreparationError('TOKEN_OPERATION_TERMINAL_STATE');
+        }
+        if (currentTokenOperation.tx_hash
+          && currentTokenOperation.tx_hash.toLowerCase() !== normalizedHash.toLowerCase()) {
+          throw new TreasuryTransactionPreparationError('TOKEN_OPERATION_TX_HASH_MISMATCH');
+        }
+      }
+
+      // Capture only an ordinary award target.  Spend and approval leases
+      // retain their existing semantics and never receive recovery bytes.
+      let recovery: EncryptedAwardRecoveryPayload | undefined;
+      const captureAwardRecovery = isAwardTransactionRecoveryCaptureEnabled()
+        && data.targetType === 'token_operation'
+        && currentTokenOperation?.operation_type === 'award';
+      if (captureAwardRecovery) {
+        try {
+          recovery = encryptAwardRecoveryTransaction(prepared.rawTransaction);
+        } catch {
+          // The signed bytes are still only in memory and the enclosing
+          // transaction rolls back.  The caller therefore cannot broadcast
+          // an award whose recovery record was not durably captured.
+          throw new TreasuryTransactionPreparationError('AWARD_RECOVERY_CAPTURE_FAILED');
+        }
+      }
+
       await trx(TREASURY_TRANSACTION_LEASES_TABLE).insert({
         operation_key: data.operationKey,
         target_operation_key: targetOperationKey,
@@ -555,26 +974,25 @@ export const TreasuryTransactions = {
         status: 'prepared',
         diagnostic_context: null,
         error_message: null,
+        ...(recovery ? {
+          award_recovery_key_id: recovery.keyId,
+          award_recovery_iv: recovery.iv,
+          award_recovery_auth_tag: recovery.authTag,
+          award_recovery_ciphertext: recovery.ciphertext,
+          award_recovery_next_at: trx.raw("now() + (? * interval '1 millisecond')", [AWARD_RECOVERY_INITIAL_GRACE_MS]),
+          award_recovery_lease_until: null,
+          award_recovery_completed_at: null,
+          award_recovery_attempts: 0,
+        } : {}),
       });
 
       if (data.targetType === 'token_operation') {
-        const current = await trx('token_operations')
-          .where({ operation_key: targetOperationKey })
-          .forUpdate()
-          .first() as TokenOperationRecord | undefined;
-        if (!current) throw new TreasuryTransactionPreparationError('TOKEN_OPERATION_NOT_FOUND');
-        if (!['submitting', 'submitted', 'unknown'].includes(current.status)) {
-          throw new TreasuryTransactionPreparationError('TOKEN_OPERATION_TERMINAL_STATE');
-        }
-        if (current.tx_hash && current.tx_hash.toLowerCase() !== normalizedHash.toLowerCase()) {
-          throw new TreasuryTransactionPreparationError('TOKEN_OPERATION_TX_HASH_MISMATCH');
-        }
         await trx('token_operations').where({ operation_key: targetOperationKey }).update({
           tx_hash: normalizedHash,
           tx_nonce: nonce,
           tx_context: prepared.context,
           status: 'submitting',
-          movement_outcome: current.movement_outcome || 'unknown',
+          movement_outcome: currentTokenOperation?.movement_outcome || 'unknown',
           error_message: null,
           updated_at: trx.fn.now(),
         });
@@ -610,7 +1028,7 @@ export const TreasuryTransactions = {
       const inserted = await trx(TREASURY_TRANSACTION_LEASES_TABLE)
         .where({ operation_key: data.operationKey })
         .first() as TreasuryTransactionLeaseRecord;
-      return { lease: inserted, alreadyPrepared: false, rawTransaction: prepared.rawTransaction };
+      return { lease: publicTreasuryLease(inserted), alreadyPrepared: false, rawTransaction: prepared.rawTransaction };
     });
   },
 
@@ -622,11 +1040,12 @@ export const TreasuryTransactions = {
         .where({ operation_key: operationKey })
         .where({ tx_hash: normalizedHash })
         .forUpdate()
-        .first() as TreasuryTransactionLeaseRecord | undefined;
+        .first() as InternalTreasuryLeaseRecord | undefined;
       if (!existing) {
-        return await trx(TREASURY_TRANSACTION_LEASES_TABLE)
+        const row = await trx(TREASURY_TRANSACTION_LEASES_TABLE)
           .where({ operation_key: operationKey })
-          .first() as TreasuryTransactionLeaseRecord | undefined;
+          .first() as InternalTreasuryLeaseRecord | undefined;
+        return row ? publicTreasuryLease(row) : undefined;
       }
       const [record] = await trx(TREASURY_TRANSACTION_LEASES_TABLE)
         .where({ operation_key: operationKey })
@@ -641,7 +1060,7 @@ export const TreasuryTransactions = {
           .whereIn('status', ['submitting', 'submitted', 'unknown'])
           .update({ status: 'submitted', updated_at: trx.fn.now() });
       }
-      return record || existing;
+      return record ? publicTreasuryLease(record as InternalTreasuryLeaseRecord) : publicTreasuryLease(existing);
     });
   },
 
@@ -655,7 +1074,7 @@ export const TreasuryTransactions = {
       const existing = await trx(TREASURY_TRANSACTION_LEASES_TABLE)
         .where({ operation_key: operationKey })
         .forUpdate()
-        .first() as TreasuryTransactionLeaseRecord | undefined;
+        .first() as InternalTreasuryLeaseRecord | undefined;
       if (!existing) return undefined;
       const [record] = await trx(TREASURY_TRANSACTION_LEASES_TABLE)
         .where({ operation_key: operationKey })
@@ -668,7 +1087,7 @@ export const TreasuryTransactions = {
         })
         .returning('*') as TreasuryTransactionLeaseRecord[];
       const targetKey = existing.target_operation_key || operationKey;
-      if (!record) return existing;
+      if (!record) return publicTreasuryLease(existing);
       if (existing.target_type === 'token_operation') {
         await trx('token_operations')
           .where({ operation_key: targetKey })
@@ -682,7 +1101,7 @@ export const TreasuryTransactions = {
       } else if (existing.target_type === 'approval_funding') {
         await updateApprovalFundingParent(trx, existing, 'unknown', diagnostic, errorMessage);
       }
-      return record;
+      return publicTreasuryLease(record as InternalTreasuryLeaseRecord);
     });
   },
 
@@ -701,7 +1120,7 @@ export const TreasuryTransactions = {
       const existing = await trx(TREASURY_TRANSACTION_LEASES_TABLE)
         .where({ operation_key: operationKey })
         .forUpdate()
-        .first() as TreasuryTransactionLeaseRecord | undefined;
+        .first() as InternalTreasuryLeaseRecord | undefined;
       if (!existing) return undefined;
       const [record] = await trx(TREASURY_TRANSACTION_LEASES_TABLE)
         .where({ operation_key: operationKey })
@@ -714,7 +1133,7 @@ export const TreasuryTransactions = {
         })
         .returning('*') as TreasuryTransactionLeaseRecord[];
       const targetKey = existing.target_operation_key || operationKey;
-      if (!record) return existing;
+      if (!record) return publicTreasuryLease(existing);
       if (existing.target_type === 'token_operation') {
         await trx('token_operations')
           .where({ operation_key: targetKey })
@@ -730,8 +1149,71 @@ export const TreasuryTransactions = {
       } else if (existing.target_type === 'approval_funding') {
         await updateApprovalFundingParent(trx, existing, 'failed', diagnostic, errorMessage);
       }
-      return record;
+      return publicTreasuryLease(record as InternalTreasuryLeaseRecord);
     });
+  },
+
+  /**
+   * Claim a bounded batch of unresolved ordinary-award recoveries.  The
+   * claim advances both timestamps in the same PostgreSQL transaction and
+   * uses SKIP LOCKED so two workers cannot own the same operation.  The
+   * token-operation row and its reservation are deliberately untouched: the
+   * original movement claim remains the handoff record.
+   */
+  async claimDueAwardRecoveries(limit: number): Promise<string[]> {
+    if (!isAwardTransactionRecoveryCaptureEnabled()) return [];
+    const boundedLimit = Math.max(1, Math.min(100, Math.floor(Number(limit)) || 1));
+    const db = getDatabase();
+    return db.transaction(async trx => {
+      const result = await trx.raw(
+        `select l.operation_key
+           from "${TREASURY_TRANSACTION_LEASES_TABLE}" l
+           join "token_operations" o
+             on o.operation_key = coalesce(l.target_operation_key, l.operation_key)
+          where l.target_type = 'token_operation'
+            and o.operation_type = 'award'
+            and l.status in ('prepared', 'submitted', 'unknown')
+            and l.award_recovery_ciphertext is not null
+            and l.award_recovery_completed_at is null
+            and (l.award_recovery_next_at is null or l.award_recovery_next_at <= now())
+            and (l.award_recovery_lease_until is null or l.award_recovery_lease_until <= now())
+          order by coalesce(l.award_recovery_next_at, l.updated_at), l.created_at
+          for update of l skip locked
+          limit ?`,
+        [boundedLimit],
+      );
+      const keys = (result.rows || [])
+        .map((row: { operation_key?: unknown }) => String(row.operation_key || ''))
+        .filter(Boolean);
+      if (keys.length === 0) return [];
+      await trx(TREASURY_TRANSACTION_LEASES_TABLE)
+        .whereIn('operation_key', keys)
+        .update({
+          award_recovery_next_at: trx.raw("now() + (? * interval '1 millisecond')", [AWARD_RECOVERY_RETRY_MS]),
+          award_recovery_lease_until: trx.raw("now() + (? * interval '1 millisecond')", [AWARD_RECOVERY_LEASE_MS]),
+          award_recovery_attempts: trx.raw('coalesce(award_recovery_attempts, 0) + 1'),
+        });
+      return keys;
+    });
+  },
+
+  /** Close recovery and discard signed bytes while keeping the hash and nonce. */
+  async completeAwardRecovery(operationKey: string): Promise<void> {
+    const db = getDatabase();
+    await db(TREASURY_TRANSACTION_LEASES_TABLE)
+      .where({ operation_key: operationKey })
+      .whereNotNull('award_recovery_ciphertext')
+      .whereNull('award_recovery_completed_at')
+      .update({
+        award_recovery_completed_at: db.fn.now(),
+        award_recovery_key_id: null,
+        award_recovery_iv: null,
+        award_recovery_auth_tag: null,
+        award_recovery_ciphertext: null,
+        award_recovery_next_at: null,
+        award_recovery_lease_until: null,
+        updated_at: db.fn.now(),
+      });
   },
 };
 
