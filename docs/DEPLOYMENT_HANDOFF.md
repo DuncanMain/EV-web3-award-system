@@ -1,43 +1,46 @@
 # Deployment handoff
 
-This handoff describes the automatic Neverflat test-environment deployment
-that runs after a push to main. It keeps the existing build, image tags,
-Compose file, secret resolver, and Dockerfile migration entrypoint. A manual
-release dispatch and a repository approval record are not part of this flow.
+This handoff describes the automatic Neverflat deployment that runs after a
+push to main. Use the local service checks to verify the update and prepare
+the protected target recovery settings before merging. [Rollout procedure](../DEPLOYMENT.md#first-rollout-with-award-recovery)
 
 ## Automation boundary
 
-The single build-and-deploy job builds the existing Dockerfile and pushes
-ghcr.io/zentrixlab/neverflat:latest plus the commit tag. It then performs a
-read-only SSH target check, copies compose.production.yaml, and runs the
-target-side backup, registry login, pull, app-only start, and loopback health
-check.
+The single build-and-deploy job builds the existing Dockerfile and publishes
+the source commit tag. It validates and uses the immutable image digest from
+that build. It checks the SSH target, then copies `compose.production.yaml`
+to a staging directory while the existing Compose file remains active.
 
 Before SCP, /root/neverflat must resolve to the canonical Neverflat directory.
 The existing .env must be inside that directory, the Compose destination must
 not be a symlink or escaped path, neverflat-db must carry Compose labels
 neverflat|postgres, and any existing neverflat-app must carry neverflat|app.
-The check reads shared-proxy and verifies Compose without creating a network or
-touching a service.
+The check reads shared-proxy and verifies Compose without starting a service.
 
-The deploy step validates the forwarded full source SHA, rechecks the
-canonical .env, compose file, database, app labels, and shared-proxy before
-removing legacy compose names or changing the target. It then writes a private
-mode-600 pg_dump for database nvf_award as role postgres, and verifies the dump
-with pg_restore --list before app launch. GHCR login uses a temporary DOCKER_CONFIG
-below /root/neverflat; the workflow carries forward any existing root Docker
-CLI plugin directory and removes only its owned temporary directory. It then
-runs:
+The deploy step validates the full source SHA and image digest, then rechecks
+the canonical .env, Compose paths, database, app labels, and shared-proxy.
+It writes a private mode-600 `pg_dump` for database `nvf_award` as role
+`postgres` and verifies the dump with `pg_restore --list`. GitHub Container
+Registry (GHCR) login uses a temporary `DOCKER_CONFIG` below `/root/neverflat`.
+The workflow carries forward any existing root Docker CLI plugin directory and
+removes its own temporary directory on exit.
 
-~~~bash
-docker compose -p neverflat -f compose.production.yaml pull app
-docker compose -p neverflat -f compose.production.yaml up -d --no-deps app
-~~~
-
-The bounded /ingest/health poll must succeed after app launch. The workflow
-does not create shared-proxy, use --remove-orphans, start PostgreSQL,
-recreate the database, or print secrets or dump contents. The existing target
-secret resolver remains scoped to the Neverflat process.
+The pinned candidate checks recovery configuration in a container with no
+network access. The target `.env` supplies the recovery flag and keys. An
+invalid or disabled configuration stops the rollout before the service is
+replaced. Before replacement, the workflow validates and preserves an
+existing immutable pin. Only when no valid pin exists does it resolve the
+running app's exact repository digest and preserve it in `.env` for rollback,
+including a first rollout from `:latest`. This keeps a still-running failed
+candidate from replacing the known-good rollback reference on retry.
+After app launch, the workflow verifies the running image and polls
+`/ingest/health` with bounded timeouts. The required read-only API smoke runs
+before a separate target-side step rechecks the candidate and atomically saves
+its digest as `NEVERFLAT_IMAGE`. If smoke fails, the previous pin remains
+available for an operator-led rollback. The workflow does
+not create shared-proxy, use --remove-orphans, start PostgreSQL, recreate the
+database, or print secrets or dump contents. The existing target secret
+resolver remains scoped to the Neverflat process.
 
 ## Local evidence
 
@@ -57,8 +60,8 @@ acceptance, provider health, partner delivery, or financial-chain evidence.
 The Dockerfile entrypoint runs the checked-in migration chain before the API
 listens, including active-wallet migration 022, the additive
 `024_add_admin_alert_settings` migration, after transaction-reliability
-migration 023. The target backup is taken before the new app is launched; it is
-not a license to restore over the target or edit financial rows. Preserve the
+migration 023, and the additive award recovery migration 026. The target backup
+is taken before the new app is launched. Preserve the
 existing eMAID, wallet, balance, award, spend, receipt, reservation, operation,
 signer, chain, and token identities.
 

@@ -386,11 +386,16 @@ function apiEnvironment(apiPort, treasuryAddress, options = {}) {
     PORT: String(apiPort),
     DATABASE_URL: resources.databaseUrl,
     POLYGON_RPC_URL: options.rpcUrl || `http://127.0.0.1:${resources.hardhatPort}`,
+    POLYGON_RPC_FALLBACK_URL: '',
+    POLYGON_RPC_FALLBACK_URLS: '',
     CHAIN_ID: '31337',
     TOKEN_CONTRACT_ADDRESS: resources.tokenAddress,
     TREASURY_ADDRESS: treasuryAddress,
     TREASURY_SIGNER_KEY: TREASURY_PRIVATE_KEY,
     TREASURY_SIGNER_KEY_FILE: '',
+    ENABLE_AWARD_TRANSACTION_RECOVERY: String(Boolean(options.awardRecoveryKeys)),
+    AWARD_RECOVERY_ENCRYPTION_KEYS: options.awardRecoveryKeys ? JSON.stringify(options.awardRecoveryKeys) : '',
+    AWARD_RECOVERY_ACTIVE_KEY_ID: options.awardRecoveryActiveKeyId || '',
     API_KEY,
     INGEST_API_KEY,
     BEIA_API_KEY: options.beiaApiKey || '',
@@ -501,6 +506,9 @@ async function startRpcProxy(options = {}) {
     dropBroadcastResponsesRemaining: Number(options.dropBroadcastResponsesRemaining || 0),
     holdBroadcastResponsesRemaining: Number(options.holdBroadcastResponsesRemaining || 0),
     heldBroadcastResponse: undefined,
+    holdBeforeFirstBroadcast: Boolean(options.holdBeforeFirstBroadcast),
+    discardHeldBroadcast: undefined,
+    failBalanceReads: false,
     forwardedBroadcastCount: 0,
     acceptedBroadcastHashes: [],
     forwardedReceiptCount: 0,
@@ -527,6 +535,26 @@ async function startRpcProxy(options = {}) {
       }
       const requests = Array.isArray(payload) ? payload : [payload];
       const methods = requests.map(item => item && item.method).filter(Boolean);
+      if (state.holdBeforeFirstBroadcast && methods.includes('eth_sendRawTransaction')) {
+        state.holdBeforeFirstBroadcast = false;
+        // This request must never reach Hardhat. The test stops the API only
+        // after the proxy has seen the send and the database has the hash.
+        await new Promise(resolve => { state.discardHeldBroadcast = resolve; });
+        response.destroy();
+        return;
+      }
+      if (state.failBalanceReads && requests.some(item => (
+        item?.method === 'eth_call' && item.params?.[0]?.data?.startsWith('0x70a08231')
+      ))) {
+        const errors = requests.map(item => ({
+          jsonrpc: '2.0',
+          id: item?.id,
+          error: { code: -32000, message: 'local balance provider unavailable' },
+        }));
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify(Array.isArray(payload) ? errors : errors[0]));
+        return;
+      }
       const isReceiptRead = methods.includes('eth_getTransactionReceipt');
       if (isReceiptRead && state.receiptFailuresRemaining > 0) {
         state.receiptFailuresRemaining -= 1;
@@ -610,6 +638,7 @@ async function startRpcProxy(options = {}) {
     },
     async close() {
       state.heldBroadcastResponse?.release();
+      state.discardHeldBroadcast?.();
       server.closeAllConnections?.();
       server.closeIdleConnections?.();
       await Promise.race([
@@ -1257,6 +1286,9 @@ async function waitForOperation(pool, operationKey, predicate, label) {
 
 async function transferLogs(provider, tokenAddress, from, to, amountUnits) {
   const transferTopic = ethers.id('Transfer(address,address,uint256)');
+  // Pin the current local block so successive checks after a transfer do
+  // not reuse an ethers cache entry for the same "latest" query.
+  const toBlock = await provider.send('eth_blockNumber', []);
   const logs = await provider.getLogs({
     address: tokenAddress,
     topics: [
@@ -1265,7 +1297,7 @@ async function transferLogs(provider, tokenAddress, from, to, amountUnits) {
       to ? ethers.zeroPadValue(to, 32) : null,
     ],
       fromBlock: 0,
-      toBlock: 'latest',
+    toBlock,
   });
   const iface = new ethers.Interface(['event Transfer(address indexed from,address indexed to,uint256 value)']);
   return logs
@@ -2953,6 +2985,384 @@ async function runFlow() {
   }
 }
 
+async function runAwardRestartRecovery(options = {}) {
+  await startDatabase();
+  const { provider } = await startHardhat();
+  const { token, treasuryAddress } = await deployToken(provider);
+  const proxy = await startRpcProxy();
+  const initialKeys = { initial: Buffer.alloc(32, 17).toString('base64') };
+  const apiOptions = {
+    rpcUrl: proxy.url,
+    beiaApiKey: 'local-beia-award-recovery-key',
+    awardRecoveryKeys: initialKeys,
+    awardRecoveryActiveKeyId: 'initial',
+  };
+  const beiaRequest = (route, options) => requestJson(route, {
+    ...options,
+    apiKey: apiOptions.beiaApiKey,
+    headers: { 'x-contract-id': UID },
+  });
+  const pool = new Pool({ connectionString: resources.databaseUrl, max: 3, connectionTimeoutMillis: 5000 });
+  try {
+    // Provision the fixture's managed wallet independently of the background
+    // gas-funding path so the crash test controls which award send is held.
+    const { generateDeterministicWallet } = require('../dist/user/walletDerivation');
+    const managedSigner = generateDeterministicWallet(UID, DERIVATION_SALT).connect(provider);
+    await provider.send('hardhat_setBalance', [managedSigner.address, ethers.toQuantity(ethers.parseEther('1'))]);
+    await (await token.connect(managedSigner).approve(treasuryAddress, ethers.MaxUint256)).wait();
+    await startApi(treasuryAddress, apiOptions);
+    assertHttp(await postIngest(failureDrillCdr('restart-recovery-funding')), 200, 'seed an existing managed wallet');
+    const wallet = assertHttp(await beiaRequest('/wallet/me'), 200, 'initial BEIA wallet lookup');
+    const walletAddress = wallet.walletAddress;
+    assert.equal(walletAddress, managedSigner.address);
+    await waitForAllowance(token, walletAddress, treasuryAddress);
+
+    const cdr = replacementOcpiCdr({
+      id: 'restart-recovery-cdr',
+      sessionId: 'restart-recovery-session',
+      providerId: PROVIDER_ID,
+      uid: UID,
+      evseId: EVSE_ID,
+    });
+    const session = assertHttp(await beiaRequest('/spend/session', {
+      method: 'POST',
+      body: { sessionId: cdr.session_id, providerId: PROVIDER_ID, chargerId: EVSE_ID, status: 'PLUGGED_IN' },
+    }), 200, 'BEIA charging session');
+    assert.equal(session.spend.eligible, true);
+    const reserved = assertHttp(await beiaRequest('/spend/me', {
+      method: 'POST',
+      body: {
+        sessionId: cdr.session_id,
+        providerId: PROVIDER_ID,
+        amount: 2,
+        label: 'restart recovery reservation',
+      },
+    }), 200, 'BEIA reserve tokens');
+    const reservationId = reserved.reservation.id;
+    assert.equal(reserved.reservation.status, 'reserved');
+    const beforeBalance = await token.balanceOf(walletAddress);
+
+    if (options.receiptInterruption) {
+      return await runAwardReceiptInterruptionScenario({
+        pool,
+        provider,
+        token,
+        treasuryAddress,
+        proxy,
+        apiOptions,
+        beiaRequest,
+        cdr,
+        reservationId,
+        walletAddress,
+        beforeBalance,
+      });
+    }
+
+    const broadcastCount = proxy.state.forwardedBroadcastCount;
+
+    proxy.state.holdBeforeFirstBroadcast = true;
+    const original = postIngest(cdr).catch(error => ({ transportError: error.message }));
+    const prepared = await waitFor('saved award before its first send', async () => {
+      if (!proxy.state.discardHeldBroadcast) return false;
+      const operation = await readOperationForTuple(pool, 'award', cdr.id, PROVIDER_ID);
+      return operation?.tx_hash ? operation : false;
+    });
+    assert.equal(proxy.state.forwardedBroadcastCount, broadcastCount);
+    assert.equal(await provider.getTransactionReceipt(prepared.tx_hash), null);
+    assert.equal((await readReservation(pool, reservationId)).status, 'reserved');
+    const stored = await pool.query(
+      'select award_recovery_ciphertext is not null as encrypted from treasury_transaction_leases where operation_key = $1',
+      [prepared.operation_key],
+    );
+    assert.equal(stored.rows[0]?.encrypted, true);
+    const adminBeforeRestart = await loginAdmin();
+    const pendingReadiness = assertHttp(
+      await requestAdminJson('/admin/readiness', adminBeforeRestart),
+      200,
+      'admin readiness with an award waiting to broadcast',
+    ).awardRecovery;
+    assert.equal(pendingReadiness.status, 'available');
+    assert.equal(pendingReadiness.pendingCount, 1, 'operator summary counts the held award');
+    assert.ok(['waiting', 'blocked'].includes(pendingReadiness.treasury));
+    assert.ok(Number.isFinite(Date.parse(pendingReadiness.oldestPendingAt)));
+    assert.ok(Number.isFinite(Date.parse(pendingReadiness.lastCheckedAt)));
+    await stopApi(true);
+    proxy.state.discardHeldBroadcast();
+    assert.ok((await original).transportError, 'the original caller did not receive a response');
+
+    await startApi(treasuryAddress, {
+      ...apiOptions,
+      awardRecoveryKeys: { ...initialKeys, rotated: Buffer.alloc(32, 34).toString('base64') },
+      awardRecoveryActiveKeyId: 'rotated',
+    });
+    const settled = await waitFor('background award and original BEIA reservation settlement', async () => {
+      const result = await beiaRequest(`/spend/reservations/${reservationId}`);
+      return result.status === 200 && result.body.status === 'settled'
+        && result.body.receiptStatus === 'settled' && result.body.spendReceipt ? result.body : false;
+    }, 90000);
+    assert.equal(settled.reservationId, reservationId);
+    assert.equal(settled.spendReceipt.payload.sessionId, cdr.session_id);
+    assert.equal(ethers.verifyMessage(settled.spendReceipt.canonicalPayload, settled.spendReceipt.signature), treasuryAddress);
+    await waitFor('the recovery job closes after the BEIA receipt is stored', async () => {
+      const result = await pool.query(
+        'select award_recovery_completed_at, award_recovery_ciphertext is null as cleared from treasury_transaction_leases where operation_key = $1',
+        [prepared.operation_key],
+      );
+      return Boolean(result.rows[0]?.award_recovery_completed_at && result.rows[0].cleared);
+    });
+    const adminAfterRestart = await loginAdmin();
+    const recoveredReadiness = assertHttp(
+      await requestAdminJson('/admin/readiness', adminAfterRestart),
+      200,
+      'admin readiness after award and receipt recovery',
+    ).awardRecovery;
+    assert.equal(recoveredReadiness.status, 'available');
+    assert.equal(recoveredReadiness.pendingCount, 0, 'operator summary clears the recovered award');
+    assert.equal(recoveredReadiness.oldestPendingAt, null);
+    assert.equal(recoveredReadiness.treasury, 'clear');
+    assert.equal((await readOperation(pool, prepared.operation_key)).status, 'projected');
+    assert.equal((await provider.getTransactionReceipt(prepared.tx_hash))?.status, 1);
+    assert.equal(await countRows(pool, 'awards', 'session_id', cdr.id), 1);
+    assert.equal(await countRows(pool, 'spends', 'session_id', cdr.session_id), 1);
+    assert.equal(await countRows(pool, 'spend_receipts', 'token_tx_hash', settled.spendReceipt.payload.tokenTxHash), 1);
+    assert.equal((await token.balanceOf(walletAddress)) - beforeBalance, ethers.parseUnits('8', 18));
+
+    const transfers = await transferLogs(provider, resources.tokenAddress, treasuryAddress, walletAddress, ethers.parseUnits('10', 18));
+    assert.equal(transfers.filter(item => item.txHash.toLowerCase() === prepared.tx_hash.toLowerCase()).length, 1);
+    const replays = await Promise.all([postIngest(cdr), postIngest(cdr)]);
+    for (const replay of replays) {
+      const body = assertHttp(replay, 200, 'repeat the original charge detail record');
+      assert.equal(body.status, 'duplicate');
+      assert.equal(body.txHash.toLowerCase(), prepared.tx_hash.toLowerCase());
+      assert.equal(body.reservationSettlement.spendReceipt.payload.receiptId, settled.spendReceipt.payload.receiptId);
+    }
+    assert.equal(await countRows(pool, 'awards', 'session_id', cdr.id), 1);
+
+    const nextCdr = failureDrillCdr('restart-recovery-lost-response');
+    proxy.state.dropBroadcastResponsesRemaining = 1;
+    const next = await postIngest(nextCdr);
+    assert.ok([200, 202].includes(next.status), 'a lost broadcast reply is accepted or pending');
+    assert.equal(proxy.state.dropBroadcastResponsesRemaining, 0, 'the local chain accepted the next award before the reply was lost');
+    const nextProjected = await waitFor('the next treasury award is projected after a lost broadcast response', async () => {
+      const row = await readOperationForTuple(pool, 'award', nextCdr.id, PROVIDER_ID);
+      return row?.status === 'projected' ? row : false;
+    }, 90000);
+    const nextReplay = assertHttp(await postIngest(nextCdr), 200, 'replay of the next treasury award');
+    assert.equal(nextReplay.txHash.toLowerCase(), nextProjected.tx_hash.toLowerCase());
+    assert.equal(await countRows(pool, 'awards', 'session_id', nextCdr.id), 1);
+    const nextTransfers = await transferLogs(provider, resources.tokenAddress, treasuryAddress, walletAddress, ethers.parseUnits('10', 18));
+    assert.equal(nextTransfers.filter(item => item.txHash.toLowerCase() === nextProjected.tx_hash.toLowerCase()).length, 1,
+      'the local chain contains one transfer after the lost broadcast reply');
+
+    proxy.state.failBalanceReads = true;
+    const degradedWallet = assertHttp(await beiaRequest('/wallet/me'), 200, 'BEIA wallet with an unavailable live balance');
+    assert.equal(degradedWallet.balanceStatus, 'unavailable');
+    assert.equal(degradedWallet.balanceSource, 'database');
+    assert.equal(degradedWallet.history.filter(entry => entry.txHash?.toLowerCase() === prepared.tx_hash.toLowerCase()).length, 1,
+      'BEIA wallet history shows one recovered award while the live balance is unavailable');
+
+    return {
+      status: 'passed',
+      sentBeforeRestart: false,
+      recoveredAfterKeyRotation: true,
+      signedPayloadClearedAfterSettlement: true,
+      adminRecoverySummaryVerified: true,
+      awardCredits: 1,
+      reservationSettlements: 1,
+      replayedOriginalRecord: true,
+      subsequentAwardRecoveredFromLostReply: true,
+      receiptVerified: true,
+      walletHistoryPreservedDuringBalanceOutage: true,
+    };
+  } finally {
+    await removeReceiptFailure(pool).catch(() => undefined);
+    await pool.end();
+  }
+}
+
+/**
+ * Receipt-interruption companion to the crash-window scenario above. The
+ * award and reservation debit are allowed to complete, then only receipt
+ * persistence is failed. The 30-second recovery grace keeps the first retry
+ * behind the original request; after the API restart the worker must recover
+ * the receipt without receiving the original CDR again.
+ */
+async function runAwardReceiptInterruptionScenario({
+  pool,
+  provider,
+  token,
+  treasuryAddress,
+  proxy,
+  apiOptions,
+  beiaRequest,
+  cdr,
+  reservationId,
+  walletAddress,
+  beforeBalance,
+}) {
+  await installReceiptFailure(pool);
+  let firstSettlement;
+  try {
+    firstSettlement = await postIngest(cdr);
+  } catch (error) {
+    throw new Error(`receipt interruption request failed: ${error.message}`);
+  }
+  assert.equal(firstSettlement.status, 202,
+    `receipt interruption response: ${JSON.stringify(firstSettlement.body)}`);
+  assert.equal(firstSettlement.body.pending, true,
+    `receipt interruption pending response: ${JSON.stringify(firstSettlement.body)}`);
+  assert.equal(firstSettlement.body.financialStatus, 'confirmed');
+  assert.equal(firstSettlement.body.reservationId, reservationId);
+  assert.ok(firstSettlement.body.reservationTxHash);
+
+  const pendingReservation = assertHttp(
+    await beiaRequest(`/spend/reservations/${reservationId}`),
+    200,
+    'BEIA reservation after receipt interruption',
+  );
+  assert.equal(pendingReservation.status, 'settled');
+  assert.equal(pendingReservation.reservationId, reservationId);
+  assert.equal(pendingReservation.receiptStatus, 'pending');
+  assert.equal(pendingReservation.spendReceipt, null);
+  assert.equal(pendingReservation.txHash, firstSettlement.body.reservationTxHash);
+
+  const awardOperation = await waitFor('receipt interruption award projection', async () => {
+    const row = await readOperationForTuple(pool, 'award', cdr.id, PROVIDER_ID);
+    return row?.status === 'projected' && row.tx_hash ? row : false;
+  }, 15000);
+  const leaseBeforeRestart = await pool.query(`
+    select award_recovery_completed_at,
+           award_recovery_attempts,
+           award_recovery_next_at,
+           award_recovery_ciphertext is not null as encrypted
+    from treasury_transaction_leases where operation_key = $1
+  `, [awardOperation.operation_key]);
+  assert.equal(leaseBeforeRestart.rows.length, 1);
+  assert.equal(leaseBeforeRestart.rows[0].award_recovery_completed_at, null,
+    'receipt interruption leaves the recovery job unfinished');
+  assert.equal(String(leaseBeforeRestart.rows[0].award_recovery_attempts || 0), '0',
+    'initial receipt failure occurs before the background worker claims the lease');
+  const recoveryNextAt = new Date(leaseBeforeRestart.rows[0].award_recovery_next_at).getTime();
+  assert.ok(Number.isFinite(recoveryNextAt) && recoveryNextAt > Date.now(),
+    'initial receipt failure retains the recovery grace window');
+  assert.equal(leaseBeforeRestart.rows[0].encrypted, true,
+    'receipt interruption retains encrypted award recovery evidence');
+
+  const awardTxHash = awardOperation.tx_hash;
+  const reservationTxHash = firstSettlement.body.reservationTxHash;
+  assert.equal(await countRows(pool, 'awards', 'session_id', cdr.id), 1,
+    'receipt interruption creates one prior award projection');
+  assert.equal(await countRows(pool, 'spends', 'session_id', cdr.session_id), 1,
+    'receipt interruption creates one reservation debit');
+  assert.equal(await countRows(pool, 'spend_receipts', 'token_tx_hash', reservationTxHash), 0,
+    'receipt interruption has no persisted spend receipt yet');
+  const debitTransfersBeforeRestart = await transferLogs(
+    provider,
+    resources.tokenAddress,
+    walletAddress,
+    treasuryAddress,
+    ethers.parseUnits('2', 18),
+  );
+  assert.equal(debitTransfersBeforeRestart.filter(item => item.txHash.toLowerCase() === reservationTxHash.toLowerCase()).length, 1,
+    'reservation debit is confirmed once before receipt recovery');
+
+  await stopApi(true);
+  await removeReceiptFailure(pool);
+  await assertReceiptFailureRemoved(pool);
+
+  await startApi(treasuryAddress, {
+    ...apiOptions,
+    awardRecoveryKeys: {
+      ...apiOptions.awardRecoveryKeys,
+      rotated: Buffer.alloc(32, 34).toString('base64'),
+    },
+    awardRecoveryActiveKeyId: 'rotated',
+  });
+
+  const settled = await waitFor('background receipt recovery without original CDR retry', async () => {
+    const result = await beiaRequest(`/spend/reservations/${reservationId}`);
+    return result.status === 200 && result.body.status === 'settled'
+      && result.body.receiptStatus === 'settled' && result.body.spendReceipt ? result.body : false;
+  }, 90000);
+  assert.equal(settled.reservationId, reservationId);
+  assert.equal(settled.txHash, reservationTxHash);
+  assert.equal(settled.spendReceipt.payload.tokenTxHash, reservationTxHash);
+  assert.equal(ethers.verifyMessage(settled.spendReceipt.canonicalPayload, settled.spendReceipt.signature), treasuryAddress);
+
+  const receiptVerification = assertHttp(await requestJson('/spend-receipts/verify', {
+    method: 'POST',
+    body: {
+      payload: settled.spendReceipt.payload,
+      signature: settled.spendReceipt.signature,
+      signerAddress: settled.spendReceipt.signerAddress,
+    },
+  }), 200, 'receipt interruption spend receipt verification');
+  assert.equal(receiptVerification.valid, true);
+
+  await waitFor('receipt interruption recovery job completion', async () => {
+    const result = await pool.query(
+      'select award_recovery_completed_at, award_recovery_ciphertext is null as cleared from treasury_transaction_leases where operation_key = $1',
+      [awardOperation.operation_key],
+    );
+    return Boolean(result.rows[0]?.award_recovery_completed_at && result.rows[0].cleared);
+  });
+  assert.equal((await readOperation(pool, awardOperation.operation_key)).status, 'projected');
+  assert.equal(await countRows(pool, 'awards', 'session_id', cdr.id), 1,
+    'receipt recovery keeps one award projection');
+  assert.equal(await countRows(pool, 'spends', 'session_id', cdr.session_id), 1,
+    'receipt recovery keeps one reservation debit');
+  assert.equal(await countRows(pool, 'spend_receipts', 'token_tx_hash', reservationTxHash), 1,
+    'receipt recovery stores one verified receipt');
+  assert.equal((await token.balanceOf(walletAddress)) - beforeBalance, ethers.parseUnits('8', 18),
+    'receipt recovery preserves the award credit minus one reservation debit');
+
+  const awardTransfers = await transferLogs(
+    provider,
+    resources.tokenAddress,
+    treasuryAddress,
+    walletAddress,
+    ethers.parseUnits('10', 18),
+  );
+  assert.equal(awardTransfers.filter(item => item.txHash.toLowerCase() === awardTxHash.toLowerCase()).length, 1,
+    'receipt recovery keeps one award transfer');
+  const debitTransfersAfterRecovery = await transferLogs(
+    provider,
+    resources.tokenAddress,
+    walletAddress,
+    treasuryAddress,
+    ethers.parseUnits('2', 18),
+  );
+  assert.equal(debitTransfersAfterRecovery.filter(item => item.txHash.toLowerCase() === reservationTxHash.toLowerCase()).length, 1,
+    'receipt recovery does not repeat the reservation debit');
+
+  const replays = await Promise.all([postIngest(cdr), postIngest(cdr)]);
+  for (const replay of replays) {
+    const body = assertHttp(replay, 200, 'idempotent receipt-interruption CDR replay');
+    assert.equal(body.status, 'duplicate');
+    assert.equal(body.txHash.toLowerCase(), awardTxHash.toLowerCase());
+    assert.equal(body.reservationSettlement.id, reservationId);
+    assert.equal(body.reservationSettlement.spendReceipt.payload.receiptId, settled.spendReceipt.payload.receiptId);
+    assert.equal(body.reservationSettlement.spendReceipt.payload.tokenTxHash, reservationTxHash);
+  }
+  assert.equal(await countRows(pool, 'awards', 'session_id', cdr.id), 1);
+  assert.equal(await countRows(pool, 'spends', 'session_id', cdr.session_id), 1);
+  assert.equal(await countRows(pool, 'spend_receipts', 'token_tx_hash', reservationTxHash), 1);
+
+  return {
+    status: 'passed',
+    originalRequestReceiptPending: true,
+    ingestRequestedOperatorReview: firstSettlement.body.requiresReview === true,
+    recoveryStartedAfterRestart: true,
+    reservationId,
+    awardTxHash,
+    reservationTxHash,
+    awardCredits: 1,
+    reservationDebits: 1,
+    verifiedReceipts: 1,
+    idempotentReplay: true,
+  };
+}
+
 async function cleanup() {
   if (resources.rpcProxy) await resources.rpcProxy.close().catch(() => undefined);
   if (resources.alertWebhook) await resources.alertWebhook.close().catch(() => undefined);
@@ -2984,7 +3394,20 @@ async function cleanup() {
 
 async function main() {
   try {
-    const result = await runFlow();
+    const awardRecoveryOnly = process.argv.includes('--award-recovery-only');
+    const awardReceiptInterruptionOnly = process.argv.includes('--award-receipt-interruption-only');
+    if (awardRecoveryOnly && awardReceiptInterruptionOnly) {
+      throw new Error('choose only one award recovery scenario flag');
+    }
+    const result = awardRecoveryOnly
+      ? await runAwardRestartRecovery()
+      : awardReceiptInterruptionOnly
+        ? await runAwardRestartRecovery({ receiptInterruption: true })
+        : await runFlow();
+    if (awardRecoveryOnly || awardReceiptInterruptionOnly) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
     const evidenceDir = path.join(APP_ROOT, 'outputs', 'failure-drill');
     fs.mkdirSync(evidenceDir, { recursive: true });
     const evidencePath = path.join(evidenceDir, `failure-drill-${HARNESS_ID}.json`);
@@ -3014,6 +3437,8 @@ module.exports = {
   startAlertWebhook,
   cleanup,
   runFlow,
+  runAwardRestartRecovery,
+  runAwardReceiptInterruptionRecovery: () => runAwardRestartRecovery({ receiptInterruption: true }),
   resources,
   postIngest,
   requestJson,

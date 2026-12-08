@@ -6,6 +6,7 @@ import { getContract } from './contract';
 import { getUserWalletConfig } from './user/userService';
 import { recordAward, approveUserForSpendingViaFunding } from './database/integration';
 import { TokenOperations } from './database/service';
+import type { TokenOperationRecord } from './database/service';
 import { assetContextMismatch, awardIntentFingerprint, awardOperationKey, canonicalTokenAmount, canonicalTransactionHash, getTokenAssetContext } from './database/tokenOperation';
 import { verifySpendEvidence, SpendEvidenceFailure, SpendEvidenceResult } from './spendEvidence';
 import { getTreasuryAddress } from './treasury/treasuryConfig';
@@ -384,6 +385,92 @@ function resolveRecoveryInput(
   return {
     normalised: stored.normalised,
     rawCDR: stored.rawCDR || currentRawCDR,
+  };
+}
+
+/**
+ * Exact replay input for a signed ordinary-award transaction.  The recovery
+ * worker receives this only after the durable award snapshot, owner, wallet,
+ * amount, asset context and saved transaction hash have been revalidated.
+ */
+export interface AwardTransactionReplayRequest {
+  operationKey: string;
+  txHash: string;
+  provider: ethers.Provider;
+  signerAddress: string;
+  chainId: string;
+  tokenContractAddress: string;
+  recipient: string;
+  amountUnits: bigint;
+}
+
+export interface PreparedAwardTransactionRecovery {
+  operation: TokenOperationRecord;
+  normalised: NormalisedSession;
+  replay?: AwardTransactionReplayRequest;
+}
+
+/**
+ * Validate and reconstruct the original ordinary award context for a
+ * background recovery attempt.  This deliberately requires the new durable
+ * snapshot and never falls back to the current caller's CDR.
+ */
+export async function prepareAwardTransactionRecovery(
+  operationKey: string,
+  treasurySigner: ethers.Signer,
+): Promise<PreparedAwardTransactionRecovery> {
+  const operation = await TokenOperations.findByKey(operationKey);
+  if (!operation) throw new Error('TOKEN_OPERATION_NOT_FOUND: award operation was not found');
+  if (operation.operation_type && operation.operation_type !== 'award') {
+    throw new Error('TOKEN_OPERATION_INTENT_MISMATCH: operation is not an award');
+  }
+
+  const snapshot = parseAwardRecoverySnapshot(operation.intent_context);
+  if (!snapshot) throw snapshotInvalid('original award recovery snapshot is unavailable');
+  const storedRecovery = validateStoredRecoverySnapshot(operation, snapshot, true);
+  if (!storedRecovery.rawCDR) throw snapshotInvalid('original CDR snapshot is unavailable');
+  if (operation.operation_key !== awardOperationKey(
+    storedRecovery.normalised.providerId,
+    storedRecovery.normalised.sessionId,
+  )) {
+    throw snapshotInvalid('stored session does not match the operation key');
+  }
+
+  const base: PreparedAwardTransactionRecovery = {
+    operation,
+    normalised: storedRecovery.normalised,
+  };
+
+  // A projected operation only needs its original CDR context for reservation
+  // settlement.  It must never enter a chain replay path.
+  if (operation.status === 'projected' || operation.status === 'failed' || !operation.tx_hash) {
+    return base;
+  }
+
+  const provider = treasurySigner.provider;
+  if (!provider) throw new Error('AWARD_RECOVERY_CHAIN_READ_UNAVAILABLE: signer provider is required');
+  const assetContext = await getTokenAssetContext(treasurySigner, getTreasuryAddress());
+  const assetMismatch = assetContextMismatch(operation.intent_context, assetContext);
+  if (assetMismatch) {
+    throw new Error(`AWARD_RECOVERY_ASSET_CONTEXT_MISMATCH: ${assetMismatch}`);
+  }
+  const amount = canonicalTokenAmount(operation.amount);
+  if (!amount || amount.units <= 0n) throw snapshotInvalid('stored award amount is invalid');
+  const txHash = canonicalTransactionHash(operation.tx_hash);
+  if (!txHash) throw new Error('AWARD_RECOVERY_CHAIN_HASH_INVALID: saved award transaction hash is invalid');
+
+  return {
+    ...base,
+    replay: {
+      operationKey,
+      txHash,
+      provider,
+      signerAddress: assetContext.signerAddress,
+      chainId: assetContext.chainId,
+      tokenContractAddress: assetContext.tokenContractAddress,
+      recipient: operation.wallet_address,
+      amountUnits: ethers.parseUnits(amount.decimal, 18),
+    },
   };
 }
 
@@ -793,7 +880,7 @@ async function projectAwardOperation(
 export async function recoverAwardOperation(
   operationKey: string,
   treasurySigner: ethers.Signer,
-  options: { requireFreshEvidence?: boolean } = {},
+  options: { requireFreshEvidence?: boolean; triggerManagedApproval?: boolean } = {},
 ): Promise<ExecutionResult> {
   const requireFreshEvidence = options.requireFreshEvidence === true;
   let operation;
@@ -1033,7 +1120,7 @@ export async function recoverAwardOperation(
     walletMode,
     treasurySigner,
     verifyEvidence,
-    false,
+    options.triggerManagedApproval === true,
     requireFreshEvidence,
     preverifiedEvidence,
   );

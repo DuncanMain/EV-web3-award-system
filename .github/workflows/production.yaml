@@ -36,6 +36,7 @@ jobs:
           password: ${{ github.token }}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -43,8 +44,27 @@ jobs:
           push: true
           no-cache: true
           tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+
+      - name: Resolve immutable candidate image
+        id: candidate
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          image_repository="${REGISTRY}/${IMAGE_NAME}"
+          [[ "$image_repository" =~ ^ghcr\.io/[a-z0-9._-]+(/[a-z0-9._-]+)*$ ]] || {
+            echo "built image repository is outside the expected GitHub Container Registry namespace" >&2
+            exit 1
+          }
+          [[ "${BUILD_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "image build did not emit a valid immutable digest" >&2
+            exit 1
+          }
+          candidate_image="${image_repository}@${BUILD_DIGEST}"
+          printf 'IMAGE_REPOSITORY=%s\n' "$image_repository" >> "$GITHUB_OUTPUT"
+          printf 'IMAGE_DIGEST=%s\n' "$BUILD_DIGEST" >> "$GITHUB_OUTPUT"
+          printf 'IMAGE_REF=%s\n' "$candidate_image" >> "$GITHUB_OUTPUT"
 
       - name: Verify NEVERFLAT target before staging
         uses: appleboy/ssh-action@v1.2.0
@@ -57,6 +77,7 @@ jobs:
             DEPLOY_DIR=/root/neverflat
             ENV_FILE="$DEPLOY_DIR/.env"
             COMPOSE_DEST="$DEPLOY_DIR/compose.production.yaml"
+            STAGING_DIR="$DEPLOY_DIR/.release-staging"
 
             canonical_deploy_dir="$(realpath -e -- "$DEPLOY_DIR" 2>/dev/null || true)"
             [[ "$canonical_deploy_dir" == "/root/neverflat" ]] || {
@@ -82,6 +103,32 @@ jobs:
               case "$canonical_compose_dest" in
                 "$canonical_deploy_dir"/*) ;;
                 *) echo "NEVERFLAT compose destination resolves outside the canonical target" >&2; exit 1 ;;
+              esac
+            fi
+            if [[ -L "$STAGING_DIR" ]]; then
+              echo "NEVERFLAT release staging directory must not be a symlink" >&2
+              exit 1
+            fi
+            if [[ -e "$STAGING_DIR" && ! -d "$STAGING_DIR" ]]; then
+              echo "NEVERFLAT release staging path must be a directory" >&2
+              exit 1
+            fi
+            mkdir -p "$STAGING_DIR"
+            canonical_staging_dir="$(realpath -e -- "$STAGING_DIR" 2>/dev/null || true)"
+            case "$canonical_staging_dir" in
+              "$canonical_deploy_dir"/*) ;;
+              *) echo "NEVERFLAT release staging directory resolves outside the canonical target" >&2; exit 1 ;;
+            esac
+            STAGED_COMPOSE_DEST="$STAGING_DIR/compose.production.yaml"
+            if [[ -L "$STAGED_COMPOSE_DEST" ]]; then
+              echo "NEVERFLAT staged compose destination must not be a symlink" >&2
+              exit 1
+            fi
+            if [[ -e "$STAGED_COMPOSE_DEST" ]]; then
+              canonical_staged_compose_dest="$(realpath -e -- "$STAGED_COMPOSE_DEST" 2>/dev/null || true)"
+              case "$canonical_staged_compose_dest" in
+                "$canonical_staging_dir"/*) ;;
+                *) echo "NEVERFLAT staged compose destination resolves outside the release staging directory" >&2; exit 1 ;;
               esac
             fi
 
@@ -111,7 +158,7 @@ jobs:
           username: root
           key: ${{ secrets.SERVER_SSH_KEY }}
           source: compose.production.yaml
-          target: /root/neverflat
+          target: /root/neverflat/.release-staging
           strip_components: 0
 
       - name: Deploy to server
@@ -128,18 +175,23 @@ jobs:
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ github.token }}
           SOURCE_COMMIT: ${{ github.sha }}
+          IMAGE_REPOSITORY: ${{ steps.candidate.outputs.IMAGE_REPOSITORY }}
+          CANDIDATE_DIGEST: ${{ steps.candidate.outputs.IMAGE_DIGEST }}
+          CANDIDATE_IMAGE: ${{ steps.candidate.outputs.IMAGE_REF }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: root
           key: ${{ secrets.SERVER_SSH_KEY }}
           command_timeout: 10m
-          envs: ADMIN_EMAIL,ADMIN_PASSWORD,BEIA_API_KEY,BEIA_ADMIN_EMAIL,BEIA_ADMIN_PASSWORD,ADMIN_ALERT_WEBHOOK_URL,SENDGRID_API_KEY,ADMIN_ALERT_EMAIL_FROM,GHCR_USER,GHCR_TOKEN,SOURCE_COMMIT
+          envs: ADMIN_EMAIL,ADMIN_PASSWORD,BEIA_API_KEY,BEIA_ADMIN_EMAIL,BEIA_ADMIN_PASSWORD,ADMIN_ALERT_WEBHOOK_URL,SENDGRID_API_KEY,ADMIN_ALERT_EMAIL_FROM,GHCR_USER,GHCR_TOKEN,SOURCE_COMMIT,IMAGE_REPOSITORY,CANDIDATE_DIGEST,CANDIDATE_IMAGE
           script: |
             set -euo pipefail
             DEPLOY_DIR=/root/neverflat
             cd "$DEPLOY_DIR"
             ENV_FILE="$DEPLOY_DIR/.env"
             COMPOSE_FILE="$DEPLOY_DIR/compose.production.yaml"
+            STAGING_DIR="$DEPLOY_DIR/.release-staging"
+            STAGED_COMPOSE_FILE="$STAGING_DIR/compose.production.yaml"
             canonical_deploy_dir="$(realpath -e -- "$DEPLOY_DIR" 2>/dev/null || true)"
             [[ "$canonical_deploy_dir" == "/root/neverflat" ]] || {
               echo "NEVERFLAT target must resolve to /root/neverflat" >&2
@@ -149,8 +201,20 @@ jobs:
               echo "SOURCE_COMMIT must be a full source commit SHA" >&2
               exit 1
             }
-            [[ -f "$ENV_FILE" && -f "$COMPOSE_FILE" ]] || {
-              echo "NEVERFLAT .env and compose file are required" >&2
+            [[ -f "$ENV_FILE" && -f "$COMPOSE_FILE" && -f "$STAGED_COMPOSE_FILE" ]] || {
+              echo "NEVERFLAT .env, active compose, and staged compose are required" >&2
+              exit 1
+            }
+            [[ "${IMAGE_REPOSITORY:-}" =~ ^ghcr\.io/[a-z0-9._-]+(/[a-z0-9._-]+)*$ ]] || {
+              echo "candidate image repository is invalid" >&2
+              exit 1
+            }
+            [[ "${CANDIDATE_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+              echo "candidate image digest is invalid" >&2
+              exit 1
+            }
+            [[ "${CANDIDATE_IMAGE:-}" == "${IMAGE_REPOSITORY}@${CANDIDATE_DIGEST}" ]] || {
+              echo "candidate image is not pinned to the emitted repository digest" >&2
               exit 1
             }
             canonical_env_file="$(realpath -e -- "$ENV_FILE" 2>/dev/null || true)"
@@ -166,6 +230,15 @@ jobs:
             case "$canonical_compose_file" in
               "$canonical_deploy_dir"/*) ;;
               *) echo "NEVERFLAT compose file resolves outside the canonical target" >&2; exit 1 ;;
+            esac
+            if [[ -L "$STAGED_COMPOSE_FILE" ]]; then
+              echo "NEVERFLAT staged compose file must not be a symlink" >&2
+              exit 1
+            fi
+            canonical_staged_compose="$(realpath -e -- "$STAGED_COMPOSE_FILE" 2>/dev/null || true)"
+            case "$canonical_staged_compose" in
+              "$canonical_deploy_dir"/*) ;;
+              *) echo "NEVERFLAT staged compose file resolves outside the canonical target" >&2; exit 1 ;;
             esac
             db_identity="$(docker inspect neverflat-db --format '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}')"
             [[ "$db_identity" == "neverflat|postgres" ]] || {
@@ -230,6 +303,85 @@ jobs:
             export DOCKER_CONFIG="$docker_config_dir"
             printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
 
+            # Pull only the immutable candidate and verify that Docker resolved
+            # the exact repository digest emitted by the build.  The preflight
+            # then uses a minimal Compose service with the same target-owned
+            # .env, while no database,
+            # chain, or network access is possible from the check container.
+            docker pull "$CANDIDATE_IMAGE" >/dev/null
+            if ! docker image inspect "$CANDIDATE_IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+              | grep -Fx -- "$CANDIDATE_IMAGE" >/dev/null; then
+              echo "local candidate image does not contain the emitted repository digest" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' \
+              'services:' \
+              '  preflight:' \
+              '    image: "${NEVERFLAT_IMAGE:?}"' \
+              '    env_file:' \
+              '      - .env' \
+              '    network_mode: none' \
+              | NEVERFLAT_IMAGE="$CANDIDATE_IMAGE" docker compose -p neverflat-recovery-preflight \
+                --project-directory "$DEPLOY_DIR" -f - \
+                run --rm --no-deps --pull never --entrypoint node preflight \
+                dist/checkAwardRecoveryConfig.js --require-enabled; then
+              echo "NEVERFLAT award recovery configuration preflight failed" >&2
+              exit 1
+            fi
+
+            immutable_image_ref() {
+              local image_ref="$1"
+              [[ "$image_ref" =~ ^ghcr\.io/[a-z0-9._-]+(/[a-z0-9._-]+)*@sha256:[0-9a-f]{64}$ ]] \
+                && [[ "$image_ref" == "${IMAGE_REPOSITORY}"@sha256:* ]]
+            }
+
+            # Preserve a valid known-good pin when retrying after a failed
+            # candidate smoke. Only a first rollout without a pin resolves
+            # the digest of the currently running container; otherwise a bad
+            # still-running candidate could replace the known-good rollback.
+            configured_image_ref="$(awk -F= '$1 == "NEVERFLAT_IMAGE" { value=substr($0,index($0,"=")+1) } END { print value }' "$ENV_FILE")"
+            previous_image_ref=""
+            if immutable_image_ref "$configured_image_ref"; then
+              previous_image_ref="$configured_image_ref"
+            else
+              running_image_id=""
+              if running_image_id="$(docker inspect neverflat-app --format '{{.Image}}' 2>/dev/null)"; then
+                previous_repo_digests="$(docker image inspect "$running_image_id" --format '{{range .RepoDigests}}{{println .}}{{end}}' 2>/dev/null || true)"
+                while IFS= read -r image_ref; do
+                  if immutable_image_ref "$image_ref"; then
+                    previous_image_ref="$image_ref"
+                    break
+                  fi
+                done <<< "$previous_repo_digests"
+              fi
+            fi
+            [[ -n "$previous_image_ref" ]] || {
+              echo "NEVERFLAT previous immutable image reference could not be resolved" >&2
+              exit 1
+            }
+
+            persist_image_pin() {
+              local image_ref="$1"
+              IMAGE_REF="$image_ref" ENV_PATH="$ENV_FILE" python3 - <<'PY'
+            import os
+            import tempfile
+            from pathlib import Path
+
+            path = Path(os.environ['ENV_PATH']).resolve(strict=True)
+            image_ref = os.environ['IMAGE_REF']
+            lines = path.read_text().splitlines()
+            kept = [line for line in lines if not line.startswith('NEVERFLAT_IMAGE=')]
+            kept.append(f'NEVERFLAT_IMAGE={image_ref}')
+            pending = tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False)
+            try:
+                with pending:
+                    pending.write('\n'.join(kept) + '\n')
+                os.replace(pending.name, path)
+            finally:
+                Path(pending.name).unlink(missing_ok=True)
+            PY
+            }
+
             python3 - <<'PY'
             import os
             from pathlib import Path
@@ -258,8 +410,21 @@ jobs:
             kept.extend(f'{key}={value}' for key, value in updates.items())
             path.write_text('\n'.join(kept) + '\n')
             PY
-            docker compose -p neverflat -f compose.production.yaml pull app
-            docker compose -p neverflat -f compose.production.yaml up -d --no-deps app
+            persist_image_pin "$previous_image_ref"
+            printf 'NEVERFLAT rollback image: %s\n' "$previous_image_ref"
+            mv -- "$STAGED_COMPOSE_FILE" "$COMPOSE_FILE"
+            NEVERFLAT_IMAGE="$CANDIDATE_IMAGE" docker compose -p neverflat -f "$COMPOSE_FILE" up -d --no-deps --pull never app
+            expected_image_id="$(docker image inspect "$CANDIDATE_IMAGE" --format '{{.Id}}')"
+            running_image_id="$(docker inspect neverflat-app --format '{{.Image}}')"
+            [[ "$running_image_id" == "$expected_image_id" ]] || {
+              echo "running NEVERFLAT app image ID does not match the resolved candidate" >&2
+              exit 1
+            }
+            running_image_ref="$(docker inspect neverflat-app --format '{{.Config.Image}}')"
+            [[ "$running_image_ref" == "$CANDIDATE_IMAGE" ]] || {
+              echo "running NEVERFLAT app image reference is not the emitted digest" >&2
+              exit 1
+            }
             healthy=0
             for _attempt in $(seq 1 24); do
               if curl --fail --silent --show-error --max-time 5 http://127.0.0.1:3005/ingest/health >/dev/null; then
@@ -286,6 +451,99 @@ jobs:
           ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
           ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
         run: node scripts/verify-live-api-smoke.js
+
+      - name: Persist verified production image pin
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE_REPOSITORY: ${{ steps.candidate.outputs.IMAGE_REPOSITORY }}
+          CANDIDATE_DIGEST: ${{ steps.candidate.outputs.IMAGE_DIGEST }}
+          CANDIDATE_IMAGE: ${{ steps.candidate.outputs.IMAGE_REF }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: root
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          command_timeout: 5m
+          envs: IMAGE_REPOSITORY,CANDIDATE_DIGEST,CANDIDATE_IMAGE
+          script: |
+            set -euo pipefail
+            DEPLOY_DIR=/root/neverflat
+            cd "$DEPLOY_DIR"
+            ENV_FILE="$DEPLOY_DIR/.env"
+            COMPOSE_FILE="$DEPLOY_DIR/compose.production.yaml"
+            canonical_deploy_dir="$(realpath -e -- "$DEPLOY_DIR" 2>/dev/null || true)"
+            [[ "$canonical_deploy_dir" == "/root/neverflat" ]] || {
+              echo "NEVERFLAT target must resolve to /root/neverflat" >&2
+              exit 1
+            }
+            [[ -f "$ENV_FILE" && -f "$COMPOSE_FILE" ]] || {
+              echo "NEVERFLAT .env and compose file are required" >&2
+              exit 1
+            }
+            [[ "${IMAGE_REPOSITORY:-}" =~ ^ghcr\.io/[a-z0-9._-]+(/[a-z0-9._-]+)*$ ]] || {
+              echo "candidate image repository is invalid" >&2
+              exit 1
+            }
+            [[ "${CANDIDATE_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+              echo "candidate image digest is invalid" >&2
+              exit 1
+            }
+            [[ "${CANDIDATE_IMAGE:-}" == "${IMAGE_REPOSITORY}@${CANDIDATE_DIGEST}" ]] || {
+              echo "candidate image is not pinned to the emitted repository digest" >&2
+              exit 1
+            }
+            canonical_env_file="$(realpath -e -- "$ENV_FILE" 2>/dev/null || true)"
+            case "$canonical_env_file" in
+              "$canonical_deploy_dir"/*) ;;
+              *) echo "NEVERFLAT .env resolves outside the canonical target" >&2; exit 1 ;;
+            esac
+            if [[ -L "$COMPOSE_FILE" ]]; then
+              echo "NEVERFLAT compose file must not be a symlink" >&2
+              exit 1
+            fi
+            canonical_compose_file="$(realpath -e -- "$COMPOSE_FILE" 2>/dev/null || true)"
+            case "$canonical_compose_file" in
+              "$canonical_deploy_dir"/*) ;;
+              *) echo "NEVERFLAT compose file resolves outside the canonical target" >&2; exit 1 ;;
+            esac
+            app_identity="$(docker inspect neverflat-app --format '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}')"
+            [[ "$app_identity" == "neverflat|app" ]] || {
+              echo "neverflat-app is not the expected NEVERFLAT app service" >&2
+              exit 1
+            }
+            running_state="$(docker inspect neverflat-app --format '{{.State.Running}}')"
+            [[ "$running_state" == "true" ]] || {
+              echo "neverflat-app is not running after the verified API smoke" >&2
+              exit 1
+            }
+            expected_image_id="$(docker image inspect "$CANDIDATE_IMAGE" --format '{{.Id}}')"
+            running_image_id="$(docker inspect neverflat-app --format '{{.Image}}')"
+            [[ "$running_image_id" == "$expected_image_id" ]] || {
+              echo "running NEVERFLAT app image ID does not match the verified candidate" >&2
+              exit 1
+            }
+            running_image_ref="$(docker inspect neverflat-app --format '{{.Config.Image}}')"
+            [[ "$running_image_ref" == "$CANDIDATE_IMAGE" ]] || {
+              echo "running NEVERFLAT app image reference is not the verified candidate digest" >&2
+              exit 1
+            }
+            IMAGE_REF="$CANDIDATE_IMAGE" ENV_PATH="$ENV_FILE" python3 - <<'PY'
+            import os
+            import tempfile
+            from pathlib import Path
+
+            path = Path(os.environ['ENV_PATH']).resolve(strict=True)
+            image_ref = os.environ['IMAGE_REF']
+            lines = path.read_text().splitlines()
+            kept = [line for line in lines if not line.startswith('NEVERFLAT_IMAGE=')]
+            kept.append(f'NEVERFLAT_IMAGE={image_ref}')
+            pending = tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False)
+            try:
+                with pending:
+                    pending.write('\n'.join(kept) + '\n')
+                os.replace(pending.name, path)
+            finally:
+                Path(pending.name).unlink(missing_ok=True)
+            PY
 
       - name: Upload sanitized live API smoke evidence
         if: always()

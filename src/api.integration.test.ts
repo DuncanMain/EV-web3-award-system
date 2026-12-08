@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { ethers } from 'ethers';
 import { createSpendReceiptPayload, signSpendReceipt } from './receipt';
-import { spendIntentFingerprint, spendOperationKey } from './database/tokenOperation';
+import { awardOperationKey, spendIntentFingerprint, spendOperationKey } from './database/tokenOperation';
 
 // These are the operations that must remain present. The parity assertion
 // derives the full expected set from the current source, so additive routes
@@ -235,6 +235,18 @@ jest.mock('./database/service', () => {
   if (mockServiceModule) return mockServiceModule;
   mockServiceModule = {
     Awards: { exists: jest.fn(), findByUser: jest.fn().mockResolvedValue([]) },
+    TreasuryTransactions: {
+      claimDueAwardRecoveries: jest.fn().mockResolvedValue([]),
+      completeAwardRecovery: jest.fn().mockResolvedValue(undefined),
+      replaySavedAwardTransaction: jest.fn().mockResolvedValue(undefined),
+      getAwardRecoveryReadiness: jest.fn().mockResolvedValue({
+        status: 'unavailable',
+        pendingCount: null,
+        oldestPendingAt: null,
+        treasury: 'unknown',
+        lastCheckedAt: null,
+      }),
+    },
     TokenOperations: {
       findByKey: jest.fn().mockImplementation(async () => process.env.TEST_AWARD_RECOVERY === 'true'
         ? {
@@ -285,6 +297,7 @@ jest.mock('./database/service', () => {
       complete: jest.fn(),
       retry: jest.fn(),
     },
+    isAtomicSettlementClaimContext: jest.fn().mockReturnValue(false),
     AuditLogs: mockAuditLogs,
     ReconciliationReports: {
       latest: jest.fn().mockResolvedValue(undefined),
@@ -432,6 +445,13 @@ describe('api integration contracts', () => {
       SpendReceipts: { findByTxHash: jest.Mock; create: jest.Mock };
       TokenOperations: { findByKey: jest.Mock; claim: jest.Mock; markConfirmed: jest.Mock; markProjected: jest.Mock };
       SpendReservations: { findBySession: jest.Mock; claimForSettlement: jest.Mock; persistSettlementContext: jest.Mock; complete: jest.Mock };
+      isAtomicSettlementClaimContext: jest.Mock;
+      TreasuryTransactions: {
+        completeAwardRecovery: jest.Mock;
+        claimDueAwardRecoveries: jest.Mock;
+        replaySavedAwardTransaction: jest.Mock;
+        getAwardRecoveryReadiness: jest.Mock;
+      };
     };
     mockedService.Awards.findByUser.mockReset().mockResolvedValue([]);
     mockedService.Spends.findByUser.mockReset().mockResolvedValue([]);
@@ -453,6 +473,17 @@ describe('api integration contracts', () => {
     mockedService.SpendReservations.claimForSettlement.mockReset().mockResolvedValue(undefined);
     mockedService.SpendReservations.persistSettlementContext.mockReset().mockResolvedValue(undefined);
     mockedService.SpendReservations.complete.mockReset().mockResolvedValue(undefined);
+    mockedService.isAtomicSettlementClaimContext.mockReset().mockReturnValue(false);
+    mockedService.TreasuryTransactions.claimDueAwardRecoveries.mockReset().mockResolvedValue([]);
+    mockedService.TreasuryTransactions.completeAwardRecovery.mockReset().mockResolvedValue(undefined);
+    mockedService.TreasuryTransactions.replaySavedAwardTransaction.mockReset().mockResolvedValue(undefined);
+    mockedService.TreasuryTransactions.getAwardRecoveryReadiness.mockReset().mockResolvedValue({
+      status: 'unavailable',
+      pendingCount: null,
+      oldestPendingAt: null,
+      treasury: 'unknown',
+      lastCheckedAt: null,
+    });
     mockedService.TokenOperations.findByKey.mockReset().mockImplementation(async () => process.env.TEST_AWARD_RECOVERY === 'true'
       ? {
         operation_key: 'award:stored-intent',
@@ -1632,6 +1663,52 @@ describe('api integration contracts', () => {
     expect(body.checks.some((check: { key: string }) => check.key === 'admin_email')).toBe(true);
     expect(body.checks.some((check: { key: string }) => check.key === 'database')).toBe(true);
     expect(body.checks.some((check: { key: string }) => check.key === 'reward_policy')).toBe(true);
+    expect(body.awardRecovery).toEqual({
+      status: 'unavailable',
+      pendingCount: null,
+      oldestPendingAt: null,
+      treasury: 'unknown',
+      lastCheckedAt: null,
+    });
+    expect(JSON.stringify(body)).not.toMatch(/ciphertext|private.?key|0x[0-9a-f]{64}/i);
+  });
+
+  it('keeps award-recovery visibility behind admin auth and off public routes', async () => {
+    const unauthorized = await fetch(`${baseUrl}/admin/readiness`);
+    expect(unauthorized.status).toBe(401);
+
+    const publicResponse = await fetch(`${baseUrl}/ingest/health`);
+    const publicBody = await publicResponse.text();
+    expect(publicResponse.status).toBe(200);
+    expect(publicBody).not.toContain('awardRecovery');
+  });
+
+  it('passes through the safe available award-recovery DTO without chain or wallet details', async () => {
+    const mockedService = jest.requireMock('./database/service') as {
+      TreasuryTransactions: { getAwardRecoveryReadiness: jest.Mock };
+    };
+    mockedService.TreasuryTransactions.getAwardRecoveryReadiness.mockResolvedValueOnce({
+      status: 'available',
+      pendingCount: 2,
+      oldestPendingAt: '2026-12-08T12:00:00.000Z',
+      treasury: 'waiting',
+      lastCheckedAt: '2026-12-08T12:00:05.000Z',
+    });
+    const token = await adminToken();
+    const res = await apiFetch('/admin/readiness', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(body.awardRecovery).toEqual({
+      status: 'available',
+      pendingCount: 2,
+      oldestPendingAt: '2026-12-08T12:00:00.000Z',
+      treasury: 'waiting',
+      lastCheckedAt: '2026-12-08T12:00:05.000Z',
+    });
+    expect(JSON.stringify(body.awardRecovery)).not.toMatch(/0x[0-9a-f]{40}|0x[0-9a-f]{64}|ciphertext|private.?key/i);
   });
 
   it('bases readiness on the selected persisted alert channel and provider state', async () => {
@@ -4695,6 +4772,45 @@ describe('api integration contracts', () => {
       });
     } finally {
       delete process.env.TEST_AWARD_RECOVERY;
+    }
+  });
+
+  it('keeps the BEIA CDR response stable while completing a no-match award recovery', async () => {
+    process.env.TEST_AWARD_RECOVERY = 'true';
+    process.env.ENABLE_AWARD_TRANSACTION_RECOVERY = 'true';
+    const mockedService = jest.requireMock('./database/service') as {
+      TreasuryTransactions: { completeAwardRecovery: jest.Mock };
+    };
+    try {
+      const res = await apiFetch('/ingest/cdr', {
+        method: 'POST',
+        headers: { 'X-Ingest-API-Key': 'test-ingest-key' },
+        body: JSON.stringify({
+          SessionID: 'beia-recovery-session',
+          ProviderID: 'beia-recovery-provider',
+          EVSEID: 'DE*NVF*BEIA01',
+          cdr_token: { contract_id: 'contract-beia-recovery' },
+          StartTime: '2026-07-05T23:00:00.000Z',
+          EndTime: '2026-07-06T00:00:00.000Z',
+          Energy: '4',
+          EnergyDirection: 'CHARGE',
+        }),
+      });
+      const body = await res.json();
+
+      expect(res.status).toBe(200);
+      expect(body).toMatchObject({
+        status: 'accepted',
+        sessionId: 'beia-recovery-session',
+        tokensAwarded: 10,
+        operationStatus: 'projected',
+        reservationSettlement: null,
+      });
+      expect(mockedService.TreasuryTransactions.completeAwardRecovery)
+        .toHaveBeenCalledWith(awardOperationKey('beia-recovery-provider', 'beia-recovery-session'));
+    } finally {
+      delete process.env.TEST_AWARD_RECOVERY;
+      delete process.env.ENABLE_AWARD_TRANSACTION_RECOVERY;
     }
   });
 
