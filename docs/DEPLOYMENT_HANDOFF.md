@@ -28,11 +28,19 @@ removes its own temporary directory on exit.
 The pinned candidate checks recovery configuration in a container with no
 network access. The target `.env` supplies the recovery flag and keys. An
 invalid or disabled configuration stops the rollout before the service is
-replaced. After app launch, the workflow verifies the running image and polls
-`/ingest/health` with bounded timeouts. The workflow
-does not create shared-proxy, use --remove-orphans, start PostgreSQL,
-recreate the database, or print secrets or dump contents. The existing target
-secret resolver remains scoped to the Neverflat process.
+replaced. Before replacement, the workflow validates and preserves an
+existing immutable pin. Only when no valid pin exists does it resolve the
+running app's exact repository digest and preserve it in `.env` for rollback,
+including a first rollout from `:latest`. This keeps a still-running failed
+candidate from replacing the known-good rollback reference on retry.
+After app launch, the workflow verifies the running image and polls
+`/ingest/health` with bounded timeouts. The required read-only API smoke runs
+before a separate target-side step rechecks the candidate and atomically saves
+its digest as `NEVERFLAT_IMAGE`. If smoke fails, the previous pin remains
+available for an operator-led rollback. The workflow does
+not create shared-proxy, use --remove-orphans, start PostgreSQL, recreate the
+database, or print secrets or dump contents. The existing target secret
+resolver remains scoped to the Neverflat process.
 
 ## Local evidence
 

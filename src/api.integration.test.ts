@@ -297,6 +297,7 @@ jest.mock('./database/service', () => {
       complete: jest.fn(),
       retry: jest.fn(),
     },
+    isAtomicSettlementClaimContext: jest.fn().mockReturnValue(false),
     AuditLogs: mockAuditLogs,
     ReconciliationReports: {
       latest: jest.fn().mockResolvedValue(undefined),
@@ -444,6 +445,7 @@ describe('api integration contracts', () => {
       SpendReceipts: { findByTxHash: jest.Mock; create: jest.Mock };
       TokenOperations: { findByKey: jest.Mock; claim: jest.Mock; markConfirmed: jest.Mock; markProjected: jest.Mock };
       SpendReservations: { findBySession: jest.Mock; claimForSettlement: jest.Mock; persistSettlementContext: jest.Mock; complete: jest.Mock };
+      isAtomicSettlementClaimContext: jest.Mock;
       TreasuryTransactions: {
         completeAwardRecovery: jest.Mock;
         claimDueAwardRecoveries: jest.Mock;
@@ -471,6 +473,7 @@ describe('api integration contracts', () => {
     mockedService.SpendReservations.claimForSettlement.mockReset().mockResolvedValue(undefined);
     mockedService.SpendReservations.persistSettlementContext.mockReset().mockResolvedValue(undefined);
     mockedService.SpendReservations.complete.mockReset().mockResolvedValue(undefined);
+    mockedService.isAtomicSettlementClaimContext.mockReset().mockReturnValue(false);
     mockedService.TreasuryTransactions.claimDueAwardRecoveries.mockReset().mockResolvedValue([]);
     mockedService.TreasuryTransactions.completeAwardRecovery.mockReset().mockResolvedValue(undefined);
     mockedService.TreasuryTransactions.replaySavedAwardTransaction.mockReset().mockResolvedValue(undefined);

@@ -329,6 +329,59 @@ jobs:
               exit 1
             fi
 
+            immutable_image_ref() {
+              local image_ref="$1"
+              [[ "$image_ref" =~ ^ghcr\.io/[a-z0-9._-]+(/[a-z0-9._-]+)*@sha256:[0-9a-f]{64}$ ]] \
+                && [[ "$image_ref" == "${IMAGE_REPOSITORY}"@sha256:* ]]
+            }
+
+            # Preserve a valid known-good pin when retrying after a failed
+            # candidate smoke. Only a first rollout without a pin resolves
+            # the digest of the currently running container; otherwise a bad
+            # still-running candidate could replace the known-good rollback.
+            configured_image_ref="$(awk -F= '$1 == "NEVERFLAT_IMAGE" { value=substr($0,index($0,"=")+1) } END { print value }' "$ENV_FILE")"
+            previous_image_ref=""
+            if immutable_image_ref "$configured_image_ref"; then
+              previous_image_ref="$configured_image_ref"
+            else
+              running_image_id=""
+              if running_image_id="$(docker inspect neverflat-app --format '{{.Image}}' 2>/dev/null)"; then
+                previous_repo_digests="$(docker image inspect "$running_image_id" --format '{{range .RepoDigests}}{{println .}}{{end}}' 2>/dev/null || true)"
+                while IFS= read -r image_ref; do
+                  if immutable_image_ref "$image_ref"; then
+                    previous_image_ref="$image_ref"
+                    break
+                  fi
+                done <<< "$previous_repo_digests"
+              fi
+            fi
+            [[ -n "$previous_image_ref" ]] || {
+              echo "NEVERFLAT previous immutable image reference could not be resolved" >&2
+              exit 1
+            }
+
+            persist_image_pin() {
+              local image_ref="$1"
+              IMAGE_REF="$image_ref" ENV_PATH="$ENV_FILE" python3 - <<'PY'
+            import os
+            import tempfile
+            from pathlib import Path
+
+            path = Path(os.environ['ENV_PATH']).resolve(strict=True)
+            image_ref = os.environ['IMAGE_REF']
+            lines = path.read_text().splitlines()
+            kept = [line for line in lines if not line.startswith('NEVERFLAT_IMAGE=')]
+            kept.append(f'NEVERFLAT_IMAGE={image_ref}')
+            pending = tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False)
+            try:
+                with pending:
+                    pending.write('\n'.join(kept) + '\n')
+                os.replace(pending.name, path)
+            finally:
+                Path(pending.name).unlink(missing_ok=True)
+            PY
+            }
+
             python3 - <<'PY'
             import os
             from pathlib import Path
@@ -357,6 +410,8 @@ jobs:
             kept.extend(f'{key}={value}' for key, value in updates.items())
             path.write_text('\n'.join(kept) + '\n')
             PY
+            persist_image_pin "$previous_image_ref"
+            printf 'NEVERFLAT rollback image: %s\n' "$previous_image_ref"
             mv -- "$STAGED_COMPOSE_FILE" "$COMPOSE_FILE"
             NEVERFLAT_IMAGE="$CANDIDATE_IMAGE" docker compose -p neverflat -f "$COMPOSE_FILE" up -d --no-deps --pull never app
             expected_image_id="$(docker image inspect "$CANDIDATE_IMAGE" --format '{{.Id}}')"
@@ -382,27 +437,6 @@ jobs:
               echo "Neverflat /ingest/health did not become ready" >&2
               exit 1
             fi
-            # Save the immutable reference only after the candidate is
-            # healthy. A startup or health failure therefore leaves the
-            # previous target pin available for operator rollback/restart.
-            python3 - <<'PY'
-            import os
-            import tempfile
-            from pathlib import Path
-
-            path = Path('.env').resolve(strict=True)
-            image_ref = os.environ['CANDIDATE_IMAGE']
-            lines = path.read_text().splitlines()
-            kept = [line for line in lines if not line.startswith('NEVERFLAT_IMAGE=')]
-            kept.append(f'NEVERFLAT_IMAGE={image_ref}')
-            pending = tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False)
-            try:
-                with pending:
-                    pending.write('\n'.join(kept) + '\n')
-                os.replace(pending.name, path)
-            finally:
-                Path(pending.name).unlink(missing_ok=True)
-            PY
 
       - name: Set up Node 22 for bounded live API smoke
         timeout-minutes: 5
@@ -417,6 +451,99 @@ jobs:
           ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
           ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
         run: node scripts/verify-live-api-smoke.js
+
+      - name: Persist verified production image pin
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE_REPOSITORY: ${{ steps.candidate.outputs.IMAGE_REPOSITORY }}
+          CANDIDATE_DIGEST: ${{ steps.candidate.outputs.IMAGE_DIGEST }}
+          CANDIDATE_IMAGE: ${{ steps.candidate.outputs.IMAGE_REF }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: root
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          command_timeout: 5m
+          envs: IMAGE_REPOSITORY,CANDIDATE_DIGEST,CANDIDATE_IMAGE
+          script: |
+            set -euo pipefail
+            DEPLOY_DIR=/root/neverflat
+            cd "$DEPLOY_DIR"
+            ENV_FILE="$DEPLOY_DIR/.env"
+            COMPOSE_FILE="$DEPLOY_DIR/compose.production.yaml"
+            canonical_deploy_dir="$(realpath -e -- "$DEPLOY_DIR" 2>/dev/null || true)"
+            [[ "$canonical_deploy_dir" == "/root/neverflat" ]] || {
+              echo "NEVERFLAT target must resolve to /root/neverflat" >&2
+              exit 1
+            }
+            [[ -f "$ENV_FILE" && -f "$COMPOSE_FILE" ]] || {
+              echo "NEVERFLAT .env and compose file are required" >&2
+              exit 1
+            }
+            [[ "${IMAGE_REPOSITORY:-}" =~ ^ghcr\.io/[a-z0-9._-]+(/[a-z0-9._-]+)*$ ]] || {
+              echo "candidate image repository is invalid" >&2
+              exit 1
+            }
+            [[ "${CANDIDATE_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+              echo "candidate image digest is invalid" >&2
+              exit 1
+            }
+            [[ "${CANDIDATE_IMAGE:-}" == "${IMAGE_REPOSITORY}@${CANDIDATE_DIGEST}" ]] || {
+              echo "candidate image is not pinned to the emitted repository digest" >&2
+              exit 1
+            }
+            canonical_env_file="$(realpath -e -- "$ENV_FILE" 2>/dev/null || true)"
+            case "$canonical_env_file" in
+              "$canonical_deploy_dir"/*) ;;
+              *) echo "NEVERFLAT .env resolves outside the canonical target" >&2; exit 1 ;;
+            esac
+            if [[ -L "$COMPOSE_FILE" ]]; then
+              echo "NEVERFLAT compose file must not be a symlink" >&2
+              exit 1
+            fi
+            canonical_compose_file="$(realpath -e -- "$COMPOSE_FILE" 2>/dev/null || true)"
+            case "$canonical_compose_file" in
+              "$canonical_deploy_dir"/*) ;;
+              *) echo "NEVERFLAT compose file resolves outside the canonical target" >&2; exit 1 ;;
+            esac
+            app_identity="$(docker inspect neverflat-app --format '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}')"
+            [[ "$app_identity" == "neverflat|app" ]] || {
+              echo "neverflat-app is not the expected NEVERFLAT app service" >&2
+              exit 1
+            }
+            running_state="$(docker inspect neverflat-app --format '{{.State.Running}}')"
+            [[ "$running_state" == "true" ]] || {
+              echo "neverflat-app is not running after the verified API smoke" >&2
+              exit 1
+            }
+            expected_image_id="$(docker image inspect "$CANDIDATE_IMAGE" --format '{{.Id}}')"
+            running_image_id="$(docker inspect neverflat-app --format '{{.Image}}')"
+            [[ "$running_image_id" == "$expected_image_id" ]] || {
+              echo "running NEVERFLAT app image ID does not match the verified candidate" >&2
+              exit 1
+            }
+            running_image_ref="$(docker inspect neverflat-app --format '{{.Config.Image}}')"
+            [[ "$running_image_ref" == "$CANDIDATE_IMAGE" ]] || {
+              echo "running NEVERFLAT app image reference is not the verified candidate digest" >&2
+              exit 1
+            }
+            IMAGE_REF="$CANDIDATE_IMAGE" ENV_PATH="$ENV_FILE" python3 - <<'PY'
+            import os
+            import tempfile
+            from pathlib import Path
+
+            path = Path(os.environ['ENV_PATH']).resolve(strict=True)
+            image_ref = os.environ['IMAGE_REF']
+            lines = path.read_text().splitlines()
+            kept = [line for line in lines if not line.startswith('NEVERFLAT_IMAGE=')]
+            kept.append(f'NEVERFLAT_IMAGE={image_ref}')
+            pending = tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False)
+            try:
+                with pending:
+                    pending.write('\n'.join(kept) + '\n')
+                os.replace(pending.name, path)
+            finally:
+                Path(pending.name).unlink(missing_ok=True)
+            PY
 
       - name: Upload sanitized live API smoke evidence
         if: always()
